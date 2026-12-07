@@ -314,11 +314,30 @@ impl<S: Stream> Client<S> {
 		Ok(result?)
 	}
 
+	/// Play `stream_key` from the remote and feed its audio/video into `sink` until the remote
+	/// stops or the connection drops, leaving the sink as it is: the caller owns what it publishes
+	/// into, so several pulls can feed one broadcast and one catalog (an
+	/// [`FlvImport`](moq_mux::container::flv::Import) of each, sharing them).
+	///
+	/// The sink is given the FLV file header first, then a tag for each media message. A frame it
+	/// fails to take is dropped, not fatal, as in [`Self::pull`].
+	pub async fn pull_into(mut self, stream_key: &str, sink: &mut impl TagSink) -> Result<()> {
+		let request = self
+			.session
+			.request_playback(stream_key.to_string())
+			.map_err(|e| anyhow::anyhow!("rtmp request play: {e:?}"))?;
+		self.work.push_back(request);
+		self.await_event(Direction::Play).await?;
+		tracing::info!(app = %self.app, "rtmp play accepted by remote");
+		sink.header().map_err(|err| anyhow::anyhow!("rtmp pull sink: {err}"))?;
+		Ok(self.pull_media(sink).await?)
+	}
+
 	/// Read FLV tags from the remote and feed them to `publisher` until EOF.
 	///
 	/// Split out from [`Self::pull`] so a read/demux error propagates to the caller,
 	/// which aborts the publisher with the cause rather than dropping it silently.
-	async fn pull_media(&mut self, publisher: &mut Publisher) -> anyhow::Result<()> {
+	async fn pull_media(&mut self, publisher: &mut impl TagSink) -> anyhow::Result<()> {
 		let mut buffer = [0u8; READ_BUFFER];
 
 		// Drain anything queued alongside the play-accepted event (the server can bundle
@@ -344,7 +363,7 @@ impl<S: Stream> Client<S> {
 	async fn pull_results(
 		&mut self,
 		results: impl IntoIterator<Item = ClientSessionResult>,
-		publisher: &mut Publisher,
+		publisher: &mut impl TagSink,
 	) -> Result<()> {
 		for result in results {
 			match result {
@@ -480,6 +499,40 @@ async fn client_handshake<S: Stream>(stream: &mut S) -> anyhow::Result<Vec<u8>> 
 				return Ok(remaining_bytes);
 			}
 		}
+	}
+}
+
+/// Where a pull's media goes: FLV tags, as [`Client::pull_into`] makes them from the RTMP messages.
+pub trait TagSink {
+	/// Take the FLV file header, before any tag.
+	fn header(&mut self) -> anyhow::Result<()>;
+	/// Take one media message as an FLV tag of `tag_type` (video or audio) at `timestamp` (ms).
+	fn push(&mut self, tag_type: u8, timestamp: u32, body: &Bytes) -> anyhow::Result<()>;
+}
+
+/// An FLV importer takes the tags whole, as it would from a file.
+impl<E: moq_mux::catalog::hang::CatalogExt> TagSink for moq_mux::container::flv::Import<E> {
+	fn header(&mut self) -> anyhow::Result<()> {
+		Ok(self.decode(&flv::file_header())?)
+	}
+
+	fn push(&mut self, tag_type: u8, timestamp: u32, body: &Bytes) -> anyhow::Result<()> {
+		anyhow::ensure!(
+			body.len() <= 0xFF_FFFF,
+			"RTMP message body {} exceeds FLV's 24-bit tag size limit",
+			body.len()
+		);
+		Ok(self.decode(&flv::tag(tag_type, timestamp, body))?)
+	}
+}
+
+impl TagSink for Publisher {
+	fn header(&mut self) -> anyhow::Result<()> {
+		Ok(())
+	}
+
+	fn push(&mut self, tag_type: u8, timestamp: u32, body: &Bytes) -> anyhow::Result<()> {
+		Publisher::push(self, tag_type, timestamp, body)
 	}
 }
 

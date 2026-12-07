@@ -12,6 +12,7 @@ mod devices;
 mod duration;
 mod fetch;
 mod hls;
+mod ladder;
 mod moq;
 mod play;
 mod publish;
@@ -319,6 +320,11 @@ async fn run() -> anyhow::Result<()> {
 			Command::Devices => {
 				cli.reject("devices")?;
 				return devices::run().await;
+			}
+			#[cfg(feature = "transcode")]
+			Command::Encoder => {
+				cli.reject("encoder")?;
+				return ladder::encoder_report();
 			}
 			// Put it back: it needs the transport bound below.
 			other => stages.push(other),
@@ -664,11 +670,20 @@ fn spawn_import(
 				tasks.spawn(hls::import(target(name), hls.playlist));
 			}
 			ImportSource::Rtmp(rtmp) => {
-				if let Some(addr) = rtmp.listen {
+				let ladder = rtmp.ladder();
+				if let Some(addr) = rtmp.endpoint.listen {
+					anyhow::ensure!(
+						ladder.is_empty(),
+						"import rtmp --listen takes no --camera-size or --size"
+					);
 					let name = require_broadcast(name, "import rtmp --listen")?;
 					tasks.spawn(rtmp::listen_import(target(name), addr));
-				} else if let Some(url) = rtmp.connect {
-					tasks.spawn(rtmp::connect_import(target(name), url));
+				} else if let Some(url) = rtmp.endpoint.connect {
+					if ladder.is_empty() {
+						tasks.spawn(rtmp::connect_import(target(name), url));
+					} else {
+						tasks.spawn(ladder::connect_import(target(name), url, ladder));
+					}
 				}
 			}
 			ImportSource::Srt(srt) => {

@@ -29,6 +29,47 @@ pub struct Args {
 	pub listen: Option<SocketAddr>,
 }
 
+/// RTMP import args: the endpoint, and (conservation.tv, `--connect` only) the smaller pictures
+/// published beside the pulled one, as renditions of one broadcast (`ladder.rs`).
+#[derive(usage::Args, Clone)]
+#[usage(unknown_flags = "error", args_override_self = false)]
+pub struct ImportArgs {
+	#[usage(flatten)]
+	pub endpoint: Args,
+
+	/// A smaller picture the camera encodes itself, pulled over RTMP while it is watched, as
+	/// `WIDTHxHEIGHT@BITRATE=URL`, repeatable. Given one, or a `--size`, the broadcast's pictures are
+	/// named `video/<shorter side>p` and its sound `audio/source`.
+	#[usage(long = "camera-size", value_name = "SIZE")]
+	pub camera_sizes: Vec<crate::ladder::CameraSize>,
+
+	/// A smaller picture made here from the pulled one, encoded while it is watched, as
+	/// `HEIGHT@BITRATE` (its shorter side), repeatable. Sizes too close to a larger one are left out.
+	/// Needs the `transcode` feature.
+	#[usage(long = "size", value_name = "SIZE")]
+	pub sizes: Vec<crate::ladder::MadeSize>,
+
+	/// How long a smaller picture keeps being pulled, or made, after its last reader leaves.
+	#[usage(long, default = "10s")]
+	pub linger: crate::duration::Duration,
+
+	/// The frame rate a smaller picture is listed at before its frames say.
+	#[usage(long = "frame-rate", default = "30")]
+	pub frame_rate: f64,
+}
+
+impl ImportArgs {
+	/// The smaller pictures beside the pulled one.
+	pub fn ladder(&self) -> crate::ladder::Ladder {
+		crate::ladder::Ladder {
+			camera: self.camera_sizes.clone(),
+			made: self.sizes.clone(),
+			linger: self.linger.into_std(),
+			frame_rate: self.frame_rate,
+		}
+	}
+}
+
 /// RTMP export args: the endpoint plus egress-only tuning. Split from the import
 /// side so the frame-drop knob only shows where it applies.
 #[derive(usage::Args, Clone)]
@@ -163,7 +204,7 @@ pub async fn connect_export(
 }
 
 /// Parse `rtmp://host[:1935]/<app>/<key>` into a resolved address, app, and stream key.
-async fn parse_url(url: &Url) -> anyhow::Result<(SocketAddr, String, String)> {
+pub(crate) async fn parse_url(url: &Url) -> anyhow::Result<(SocketAddr, String, String)> {
 	anyhow::ensure!(url.scheme() == "rtmp", "rtmp url must use the rtmp scheme: {url}");
 
 	let host = url

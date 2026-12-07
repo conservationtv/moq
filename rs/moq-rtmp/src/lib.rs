@@ -89,8 +89,9 @@ mod server;
 /// [`Config::export_max_age`].
 pub const DEFAULT_MAX_AGE: Duration = Duration::from_secs(2);
 
-pub use dial::Client;
+pub use dial::{Client, TagSink};
 pub use error::{Error, Result};
+pub use flv::{TAG_AUDIO, TAG_VIDEO};
 pub use listen::{ActivePaths, Config, PathGuard, run};
 pub use server::{Conn, PUBLISH_IDLE_TIMEOUT, Play, Publish, Request, Server, Stream, accept_stream, configure_socket};
 

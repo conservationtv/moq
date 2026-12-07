@@ -600,6 +600,9 @@ pub enum Command {
 	/// List the capture devices `import capture` can name.
 	#[cfg(feature = "capture")]
 	Devices,
+	/// Say which H.264 encoder sizes made here (`import rtmp --size`) would use, as JSON.
+	#[cfg(feature = "transcode")]
+	Encoder,
 }
 
 impl Command {
@@ -652,6 +655,8 @@ impl Command {
 			Self::Completion(_) => "completion",
 			#[cfg(feature = "capture")]
 			Self::Devices => "devices",
+			#[cfg(feature = "transcode")]
+			Self::Encoder => "encoder",
 		}
 	}
 
@@ -745,7 +750,7 @@ pub enum ImportSource {
 	/// Pull a remote HLS / LL-HLS playlist (http/https URL or local file) into MoQ.
 	Hls(crate::hls::ImportArgs),
 	/// RTMP: pull a remote play (`--connect`) or accept incoming publishes (`--listen`).
-	Rtmp(crate::rtmp::Args),
+	Rtmp(crate::rtmp::ImportArgs),
 	/// SRT: pull a remote stream (`--connect`) or accept incoming publishes (`--listen`).
 	Srt(crate::srt::ImportArgs),
 	/// WebRTC: WHEP client pulling a remote (`--connect`) or WHIP server accepting publishes (`--listen`).

@@ -83,6 +83,28 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 	/// The source's mapping onto the broadcast clock, set by [`live`](Self::live). `None`
 	/// publishes the tag timestamps verbatim.
 	anchor: Option<crate::clock::Anchor>,
+
+	/// What the tracks are named, set by [`with_names`](Self::with_names). `None` mints a unique
+	/// name for each.
+	names: Option<TrackNames>,
+}
+
+/// What an [`Import`] names the tracks it demuxes, in place of the unique names it mints otherwise:
+/// a video track by its config (its size, say, as `video/720p`), and the audio track by a fixed name.
+/// A video track can be given the bitrate it is listed at, too, in place of the one measured.
+///
+/// A name already held by a live track (two video tracks of one size, from a multitrack source) falls
+/// back to a unique one.
+#[derive(Clone)]
+pub struct TrackNames {
+	/// The name of a video track, given its config.
+	pub video: fn(&VideoConfig) -> String,
+	/// The name of the audio track.
+	pub audio: String,
+	/// The bitrate a video track is listed at, given its config; `None` lists the measured one. A
+	/// fixed figure suits a reader choosing between renditions by bitrate, which a still scene's
+	/// measured one would mislead.
+	pub video_bitrate: Option<fn(&VideoConfig) -> u64>,
 }
 
 /// The demuxed video track plus its current catalog config, so a repeated
@@ -116,7 +138,14 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			video: BTreeMap::new(),
 			audio: BTreeMap::new(),
 			anchor: None,
+			names: None,
 		}
+	}
+
+	/// Name the tracks as `names` says, rather than minting a unique name for each.
+	pub fn with_names(mut self, names: TrackNames) -> Self {
+		self.names = Some(names);
+		self
 	}
 
 	/// Publish on the broadcast clock rather than the source's own tag timestamps.
@@ -544,11 +573,14 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// (Re)build the video track `track_id` for `config`, unless it matches the current one.
 	fn init_video(&mut self, track_id: u8, mut config: VideoConfig) -> anyhow::Result<()> {
 		config.container = self.container.clone();
+		if let Some(bitrate) = self.names.as_ref().and_then(|names| names.video_bitrate) {
+			config.bitrate = config.bitrate.or(Some(bitrate(&config)));
+		}
 		if self.video.get(&track_id).is_some_and(|s| s.config == config) {
 			return Ok(());
 		}
 
-		let net_track = self.replace_video(track_id)?;
+		let net_track = self.replace_video(track_id, &config)?;
 		// Build the wire producer before advertising the rendition. Both steps are fallible (an
 		// unsupported container, a colliding timeline track), and a rendition published for a track
 		// we then fail to produce would be advertised to consumers but never served.
@@ -641,13 +673,29 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 
 	/// Drop any existing video track `track_id` (finishing it and clearing its
 	/// catalog rendition) and allocate a fresh one.
-	fn replace_video(&mut self, track_id: u8) -> anyhow::Result<moq_net::track::Producer> {
+	fn replace_video(&mut self, track_id: u8, config: &VideoConfig) -> anyhow::Result<moq_net::track::Producer> {
 		if let Some(mut old) = self.video.remove(&track_id) {
 			old.track.finish()?;
 		}
-		Ok(self
-			.broadcast
-			.unique_track(".flv-v", self.catalog.track_info(hang::catalog::PRIORITY.video))?)
+		let info = self.catalog.track_info(hang::catalog::PRIORITY.video);
+		let named = self.names.as_ref().map(|names| (names.video)(config));
+		self.named_track(named, ".flv-v", info)
+	}
+
+	/// A track named `name` where one is given and free, otherwise one with a unique name ending in `suffix`.
+	fn named_track(
+		&self,
+		name: Option<String>,
+		suffix: &str,
+		info: moq_net::track::Info,
+	) -> anyhow::Result<moq_net::track::Producer> {
+		if let Some(name) = name {
+			match self.broadcast.create_track(name.as_str(), info.clone()) {
+				Ok(track) => return Ok(track),
+				Err(err) => tracing::debug!(%name, %err, "track name taken; minting a unique one"),
+			}
+		}
+		Ok(self.broadcast.unique_track(suffix, info)?)
 	}
 
 	/// Drop any existing audio track `track_id` (finishing it and clearing its
@@ -656,9 +704,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		if let Some(mut old) = self.audio.remove(&track_id) {
 			old.track.finish()?;
 		}
-		Ok(self
-			.broadcast
-			.unique_track(".flv-a", self.catalog.track_info(hang::catalog::PRIORITY.audio))?)
+		let info = self.catalog.track_info(hang::catalog::PRIORITY.audio);
+		let named = self.names.as_ref().map(|names| names.audio.clone());
+		self.named_track(named, ".flv-a", info)
 	}
 
 	/// Close the current group on every track and reopen at `sequence`.
