@@ -22,7 +22,8 @@
 //! reserved one: a reader that takes its tracks from the first catalog it sees (`export rtmp`)
 //! never sees the sound without the picture.
 
-use std::collections::HashSet;
+#[cfg(feature = "transcode")]
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -76,6 +77,7 @@ impl std::str::FromStr for CameraSize {
 /// A smaller picture made here, from the camera's own: its shorter side, and the bitrate it is encoded
 /// at. Written `HEIGHT@BITRATE`.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(feature = "transcode"), allow(dead_code))]
 pub struct MadeSize {
 	pub height: u32,
 	pub bitrate: u64,
@@ -426,6 +428,7 @@ fn parse_avcc(avcc: &[u8]) -> anyhow::Result<(Bytes, usize)> {
 }
 
 /// A picture's size.
+#[cfg(feature = "transcode")]
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Size {
 	width: u32,
@@ -436,6 +439,7 @@ struct Size {
 /// fits its ladder: each scaled from the source to its shorter side (even, as encoders want), and kept
 /// only when it has at most 0.6 of the pixels of the picture above it. `taken` are pictures already in
 /// the broadcast (the camera's sizes), which count as above.
+#[cfg(feature = "transcode")]
 fn fit(source: Size, made: &[MadeSize], taken: &[Size]) -> Vec<(MadeSize, Size)> {
 	let short = source.width.min(source.height);
 	let mut above: Vec<Size> = std::iter::once(source).chain(taken.iter().copied()).collect();
@@ -516,11 +520,16 @@ async fn made_sizes(
 		tracing::warn!(?result, "the transcoder stopped");
 		Ok(result?)
 	});
-	let names: HashSet<String> = fitted
+	// moq-transcode names a size `video/<height>p` for the height it is asked for, and again with a
+	// revision (`video/360p.2`) each time it resolves its ladder anew, as it does when the source's
+	// catalog entry changes: its old track ends, and readers follow the new name. The broadcast keeps
+	// one name for each size, so which of the transcoder's tracks it is now is followed here.
+	let theirs: HashMap<String, String> = fitted
 		.iter()
-		.map(|(_, size)| video_name(size.width, size.height))
+		.map(|(wanted, size)| (format!("video/{}p", wanted.height), video_name(size.width, size.height)))
 		.collect();
-	tasks.spawn(mirror_catalog(made.clone(), names, catalog.clone()));
+	let (current, following) = tokio::sync::watch::channel(HashMap::new());
+	tasks.spawn(mirror_catalog(made.clone(), theirs, catalog.clone(), current));
 	for (wanted, size) in fitted {
 		let name = video_name(size.width, size.height);
 		let created = broadcast
@@ -537,7 +546,7 @@ async fn made_sizes(
 				tracing::warn!(name = %listed, %err, "could not list a made size");
 			}
 		})?;
-		tasks.spawn(forward(name, created, made.clone(), ladder.linger));
+		tasks.spawn(forward(name, created, made.clone(), following.clone(), ladder.linger));
 	}
 	while let Some(result) = tasks.join_next().await {
 		result.context("a making task panicked")??;
@@ -569,12 +578,28 @@ fn provisional_config(hint: &moq_mux::catalog::VideoHint) -> VideoConfig {
 	config
 }
 
-/// Copy the transcoder's entry for each size into the broadcast's catalog, whenever it changes.
+/// The name moq-transcode gave a size's first track, and its revision: `video/360p.2` is
+/// (`video/360p`, 2), and `video/360p` (`video/360p`, 1).
+#[cfg(feature = "transcode")]
+fn revision_of(name: &str) -> (&str, u32) {
+	match name.rsplit_once('.') {
+		Some((base, revision)) => match revision.parse() {
+			Ok(revision) => (base, revision),
+			Err(_) => (name, 1),
+		},
+		None => (name, 1),
+	}
+}
+
+/// Copy the transcoder's entry for each size into the broadcast's catalog, under the broadcast's name
+/// for it, whenever it changes, and say which of the transcoder's tracks each size is now (`current`,
+/// by the broadcast's name). `theirs` maps the transcoder's first name for each size to the broadcast's.
 #[cfg(feature = "transcode")]
 async fn mirror_catalog(
 	made: moq_net::broadcast::Consumer,
-	names: HashSet<String>,
+	theirs: HashMap<String, String>,
 	mut catalog: moq_mux::catalog::Producer,
+	current: tokio::sync::watch::Sender<HashMap<String, String>>,
 ) -> anyhow::Result<()> {
 	let mut subscriber = made
 		.track(hang::Catalog::DEFAULT_NAME)?
@@ -584,15 +609,30 @@ async fn mirror_catalog(
 	while let Some(mut group) = subscriber.recv_group().await? {
 		while let Some(frame) = group.read_frame().await? {
 			let derived: hang::Catalog = hang::Catalog::from_slice(&frame.payload)?;
-			let entries: Vec<(String, VideoConfig)> = derived
-				.video
-				.renditions
+			// The latest revision of each size, by the broadcast's name for it.
+			let mut latest: HashMap<String, (u32, String, VideoConfig)> = HashMap::new();
+			for (name, mut config) in derived.video.renditions {
+				let (base, revision) = revision_of(&name);
+				let Some(ours) = theirs.get(base) else { continue };
+				if latest.get(ours).is_some_and(|(seen, _, _)| *seen >= revision) {
+					continue;
+				}
+				config.optimize_for_latency = Some(true);
+				latest.insert(ours.clone(), (revision, name, config));
+			}
+			current.send_if_modified(|current| {
+				let mut changed = false;
+				for (ours, (_, name, _)) in &latest {
+					if current.get(ours) != Some(name) {
+						current.insert(ours.clone(), name.clone());
+						changed = true;
+					}
+				}
+				changed
+			});
+			let entries: Vec<(String, VideoConfig)> = latest
 				.into_iter()
-				.filter(|(name, _)| names.contains(name))
-				.map(|(name, mut config)| {
-					config.optimize_for_latency = Some(true);
-					(name, config)
-				})
+				.map(|(ours, (_, _, config))| (ours, config))
 				.collect();
 			catalog.mutate(move |catalog| {
 				for (name, config) in entries {
@@ -607,45 +647,88 @@ async fn mirror_catalog(
 	Ok(())
 }
 
+/// How far back a forwarded size's subscription to the transcoder reaches: enough for a group to be
+/// read in full after the next one begins.
+#[cfg(feature = "transcode")]
+const FORWARD_MAX_AGE: Duration = Duration::from_secs(5);
+
 /// Forward a size's frames from the transcoder while the broadcast's track for it has a reader, and for
-/// `linger` after the last one leaves; the transcoder encodes it only while forwarded.
+/// `linger` after the last one leaves; the transcoder encodes it only while forwarded. Which of the
+/// transcoder's tracks it is forwarded from is `following`'s, by the broadcast's name: a new one is
+/// taken up as soon as the transcoder names it.
 #[cfg(feature = "transcode")]
 async fn forward(
 	name: String,
 	track: moq_net::track::Producer,
 	made: moq_net::broadcast::Consumer,
+	mut following: tokio::sync::watch::Receiver<HashMap<String, String>>,
 	linger: Duration,
 ) -> anyhow::Result<()> {
 	let demand = track.demand();
 	loop {
 		demand.used().await?;
-		tracing::info!(%name, "made size wanted: encoding");
+		let theirs = following.borrow_and_update().get(&name).cloned();
+		let Some(theirs) = theirs else {
+			// Not in the transcoder's catalog yet.
+			tokio::select! {
+				changed = following.changed() => changed.context("the transcoder's catalog ended")?,
+				() = tokio::time::sleep(Duration::from_secs(2)) => {}
+			}
+			continue;
+		};
+		tracing::info!(%name, from = %theirs, "made size wanted: encoding");
 		let started = Instant::now();
-		let subscribed = match made.track(&name) {
-			Ok(made) => made.subscribe(None).await,
+		// Every group in full: the default budget delivers only the latest group, cancelling one being
+		// read as soon as the next begins.
+		let subscription = moq_net::track::Subscription::default().with_max_age(FORWARD_MAX_AGE);
+		let subscribed = match made.track(&theirs) {
+			Ok(made) => made.subscribe(subscription).await,
 			Err(err) => Err(err),
 		};
 		let mut subscriber = match subscribed {
 			Ok(subscriber) => subscriber,
 			Err(err) => {
-				// The transcoder may not have this size (yet): try again while it is wanted.
-				tracing::warn!(%name, %err, "the transcoder has no such size");
+				// The transcoder may not have this track (any more): try again while it is wanted.
+				tracing::warn!(%name, from = %theirs, %err, "the transcoder has no such size");
 				tokio::time::sleep(Duration::from_secs(2)).await;
 				continue;
 			}
 		};
 		let mut wanted_at = Instant::now();
+		let mut renamed = false;
 		'forwarding: loop {
 			let group = tokio::select! {
-				group = subscriber.recv_group() => group?,
+				group = subscriber.recv_group() => match group {
+					Ok(group) => group,
+					Err(err) => {
+						tracing::warn!(%name, %err, "reading the transcoder failed");
+						break 'forwarding;
+					}
+				},
 				() = tokio::time::sleep(linger) => {
 					if demand.is_used() { wanted_at = Instant::now(); continue } else { break 'forwarding }
+				}
+				// The transcoder resolved its ladder again: take up its new track.
+				changed = following.changed() => {
+					changed.context("the transcoder's catalog ended")?;
+					if following.borrow().get(&name) == Some(&theirs) { continue }
+					tracing::info!(%name, "the transcoder renamed the size: following it");
+					renamed = true;
+					break 'forwarding;
 				}
 			};
 			let Some(mut group) = group else { break };
 			let mut out = track.append_group()?;
-			while let Some(frame) = group.read_frame().await? {
-				out.write_frame(frame.timestamp, frame.payload)?;
+			loop {
+				match group.read_frame().await {
+					Ok(Some(frame)) => out.write_frame(frame.timestamp, frame.payload)?,
+					Ok(None) => break,
+					Err(err) => {
+						// Cut short: what was forwarded of it stands, and the next group starts afresh.
+						tracing::debug!(%name, %err, "a group of the transcoder's was cut short");
+						break;
+					}
+				}
 			}
 			out.finish()?;
 			if demand.is_used() {
@@ -654,7 +737,9 @@ async fn forward(
 				break;
 			}
 		}
-		tracing::info!(%name, seconds = started.elapsed().as_secs(), "made size no longer wanted: stopped");
+		if !renamed {
+			tracing::info!(%name, seconds = started.elapsed().as_secs(), "made size no longer wanted: stopped");
+		}
 	}
 }
 
