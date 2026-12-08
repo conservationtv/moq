@@ -16,6 +16,14 @@
 //! [`with_multitrack`](Export::with_multitrack) every rendition is muxed instead,
 //! each as an enhanced-RTMP multitrack track addressed by its own track id (use
 //! this only for a player that advertised the `Multitrack` capability).
+//!
+//! conservation.tv: a single-track stream can be given a [`VideoTarget`], the size it is drawn at,
+//! with [`set_video_target`](Export::set_video_target), before or after the header. The rendition
+//! sent is then the smallest at least that large, and a new target switches renditions mid-stream:
+//! the new one is read beside the old until its first keyframe that has caught up with what was
+//! sent, and the stream carries on from there. An H.264 keyframe whose parameter sets differ from
+//! the header's carries them in band, as decoders (FFmpeg, and so OBS) and MediaMTX expect of a
+//! stream that changes size, so no new sequence header is needed.
 
 use std::task::Poll;
 
@@ -117,6 +125,38 @@ pub struct Export {
 
 	/// True once the file header and sequence headers have been emitted.
 	header_emitted: bool,
+
+	/// The size the picture is drawn at, which chooses the single-track video rendition.
+	video_target: Option<VideoTarget>,
+	/// The latest catalog, as filtered, which a new target chooses from.
+	latest: Option<Catalog>,
+	/// The rendition being switched to, read beside the bound one until it can take over.
+	switching: Option<FlvTrack>,
+	/// The video config record the header carried, which keyframes with another one carry in band.
+	header_video_record: Option<Bytes>,
+	/// The presentation timestamp of the last video tag sent, in FLV milliseconds.
+	last_video_pts: Option<u32>,
+	/// The latest timestamp read from the rendition being switched to, in FLV milliseconds.
+	switch_seen: Option<u32>,
+	/// When the stream was last held for the rendition being switched to with nothing new from it.
+	switch_stalled: Option<std::time::Instant>,
+}
+
+/// How far ahead of the rendition being switched to the stream is held back, so that rendition (a
+/// size made from the stream's, or pulled by another route) can catch up to a keyframe after what
+/// was sent. A rendition further behind than this is not waited for.
+const SWITCH_HOLD_MS: u32 = 1000;
+
+/// How long the stream is held for the rendition being switched to while nothing new comes from it,
+/// before the switch is given up.
+const SWITCH_STALL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The size a single-track stream's picture is drawn at: the rendition sent is the smallest at
+/// least this large in both dimensions, or the largest when none is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+pub struct VideoTarget {
+	pub width: u32,
+	pub height: u32,
 }
 
 /// A subscribed rendition feeding the muxer.
@@ -139,6 +179,10 @@ struct FlvTrack {
 	dts_reserve: u32,
 	/// Last authored video DTS, in FLV milliseconds.
 	last_dts: Option<u32>,
+	/// Carry the parameter sets in band on every keyframe: a rendition switched to after the
+	/// header, whose sets the header's config record doesn't hold, or which share their ids with
+	/// sets a decoder has since been sent.
+	inband_params: bool,
 }
 
 impl FlvTrack {
@@ -189,6 +233,13 @@ impl Export {
 			video: Vec::new(),
 			audio: Vec::new(),
 			header_emitted: false,
+			video_target: None,
+			latest: None,
+			switching: None,
+			header_video_record: None,
+			last_video_pts: None,
+			switch_seen: None,
+			switch_stalled: None,
 		})
 	}
 
@@ -221,6 +272,22 @@ impl Export {
 	pub fn with_select(mut self, select: crate::select::Broadcast) -> Self {
 		self.select = Some(select);
 		self
+	}
+
+	/// Send the rendition that suits a picture drawn at `target` (none: the best), switching to it
+	/// mid-stream once the header has gone out. Single-track only; multitrack sends every rendition.
+	pub fn set_video_target(&mut self, target: Option<VideoTarget>) -> anyhow::Result<()> {
+		if self.video_target == target {
+			return Ok(());
+		}
+		self.video_target = target;
+		self.follow_target()
+	}
+
+	/// When the stream, held back for a rendition being switched to, gives up on it. Poll again then:
+	/// nothing else wakes a stream held for a rendition that has stopped.
+	pub fn switch_deadline(&self) -> Option<std::time::Instant> {
+		self.switch_stalled.map(|since| since + SWITCH_STALL)
 	}
 
 	/// Get the next byte chunk.
@@ -268,11 +335,20 @@ impl Export {
 			}
 		}
 
+		// 2b. Read the rendition being switched to, until it can take over.
+		if self.header_emitted {
+			self.poll_switching(waiter)?;
+		}
+
 		// 3. Emit the header once every track's codec config has resolved.
 		if !self.header_emitted {
 			if self.header_ready() {
 				let header = self.build_header()?;
 				self.header_emitted = true;
+				self.header_video_record = match self.video.first() {
+					Some(track) => track.config_record()?.map(Bytes::copy_from_slice),
+					None => None,
+				};
 				return Poll::Ready(Ok(Some(header)));
 			}
 			// The catalog closed and nothing more can resolve a codec config (no
@@ -283,8 +359,9 @@ impl Export {
 			return Poll::Pending;
 		}
 
-		// 4. Emit the smallest FLV tag timestamp as one tag.
-		if let Some((is_video, index)) = self.pick_next_track()? {
+		// 4. Emit the smallest FLV tag timestamp as one tag, up to where a switch holds the stream.
+		let hold = self.switch_hold()?;
+		if let Some((is_video, index)) = self.pick_next_track(hold)? {
 			let track = if is_video {
 				&mut self.video[index]
 			} else {
@@ -333,6 +410,11 @@ impl Export {
 		if !self.header_emitted {
 			self.bind_video(&catalog)?;
 			self.bind_audio(&catalog)?;
+			self.latest = Some(catalog);
+		} else if !self.multitrack {
+			// A rendition the target suits better may have appeared (or gone): switch to it.
+			self.latest = Some(catalog);
+			self.follow_target()?;
 		} else if self.multitrack
 			&& (catalog.video.renditions.len() > self.video.len() || catalog.audio.renditions.len() > self.audio.len())
 		{
@@ -354,9 +436,14 @@ impl Export {
 			// The best rendition FLV can carry, whatever the names. The rest follow in
 			// rank order so a catalog with nothing FLV carries fails on its best one.
 			let mut ranked: Vec<_> = catalog.video.ranked().collect();
-			ranked.sort_by_key(|(_, config)| {
-				video_flavor(config).is_err() || !matches!(config.container, Container::Legacy | Container::Loc)
-			});
+			ranked.sort_by_key(|(_, config)| !flv_carries(config));
+			// The rendition the target suits, ahead of the rest.
+			if let Some(chosen) = choose_video(catalog, self.video_target)
+				&& let Some(index) = ranked.iter().position(|(name, _)| **name == chosen)
+			{
+				let chosen = ranked.remove(index);
+				ranked.insert(0, chosen);
+			}
 			ranked
 		};
 
@@ -377,31 +464,190 @@ impl Export {
 			if self.video.iter().any(|t| &t.name == name) {
 				continue;
 			}
-			let flavor = video_flavor(config)?;
-			ensure_legacy(&config.container, "video", name)?;
-			// AV1's av1C is optional in the catalog; synthesize one from the codec
-			// struct so the enhanced SequenceStart tag always has a config record.
-			let fallback_description = match (&config.codec, config.description.as_ref()) {
-				(VideoCodec::AV1(av1), None) => Some(Bytes::copy_from_slice(&av1c_bytes(av1))),
-				_ => None,
-			};
-			let Some(source) = ExportSource::for_video(&self.source, name, config, self.max_age)? else {
-				continue;
-			};
 			let track_id = u8::try_from(self.video.len()).context("too many FLV video tracks")?;
-			self.video.push(FlvTrack {
-				name: name.clone(),
-				track_id,
-				source,
-				pending: None,
-				finished: false,
-				flavor,
-				fallback_description,
-				dts_reserve: dts_reserve(config),
-				last_dts: None,
-			});
+			if let Some(track) = self.video_track(name, config, track_id)? {
+				self.video.push(track);
+			}
 		}
 		Ok(())
+	}
+
+	/// Subscribe to the video rendition `name`, or `None` if it can't be read.
+	fn video_track(
+		&self,
+		name: &str,
+		config: &hang::catalog::VideoConfig,
+		track_id: u8,
+	) -> anyhow::Result<Option<FlvTrack>> {
+		let flavor = video_flavor(config)?;
+		ensure_legacy(&config.container, "video", name)?;
+		// AV1's av1C is optional in the catalog; synthesize one from the codec
+		// struct so the enhanced SequenceStart tag always has a config record.
+		let fallback_description = match (&config.codec, config.description.as_ref()) {
+			(VideoCodec::AV1(av1), None) => Some(Bytes::copy_from_slice(&av1c_bytes(av1))),
+			_ => None,
+		};
+		let Some(source) = ExportSource::for_video(&self.source, name, config, self.max_age)? else {
+			return Ok(None);
+		};
+		Ok(Some(FlvTrack {
+			name: name.to_string(),
+			track_id,
+			source,
+			pending: None,
+			finished: false,
+			flavor,
+			fallback_description,
+			dts_reserve: dts_reserve(config),
+			last_dts: None,
+			inband_params: false,
+		}))
+	}
+
+	/// Send the rendition the target chooses: before the header by binding it, and after by
+	/// switching to it at its next keyframe. A single-track H.264 stream only, as only H.264's
+	/// parameter sets are carried in band here.
+	fn follow_target(&mut self) -> anyhow::Result<()> {
+		if self.multitrack {
+			return Ok(());
+		}
+		let Some(catalog) = self.latest.clone() else {
+			return Ok(());
+		};
+		if !self.header_emitted {
+			return self.bind_video(&catalog);
+		}
+
+		let Some(bound) = self.video.first() else {
+			return Ok(());
+		};
+		let Some(chosen) = choose_video(&catalog, self.video_target) else {
+			return Ok(());
+		};
+		if chosen == bound.name {
+			if let Some(next) = &self.switching {
+				tracing::debug!(rendition = %next.name, "FLV video switch cancelled");
+			}
+			self.end_switch();
+			return Ok(());
+		}
+		if self.switching.as_ref().is_some_and(|next| next.name == chosen) {
+			return Ok(());
+		}
+		let config = &catalog.video.renditions[&chosen];
+		if bound.flavor != Flavor::Avc || video_flavor(config)? != Flavor::Avc {
+			tracing::debug!(rendition = %chosen, "FLV video switches only between H.264 renditions");
+			return Ok(());
+		}
+		let track_id = bound.track_id;
+		let from = bound.name.clone();
+		self.end_switch();
+		self.switching = self.video_track(&chosen, config, track_id)?.map(|mut next| {
+			next.inband_params = true;
+			next
+		});
+		if self.switching.is_some() {
+			tracing::info!(%from, to = %chosen, "switching FLV video rendition");
+		}
+		Ok(())
+	}
+
+	/// Read the rendition being switched to up to its first keyframe after the last video sent,
+	/// and swap it in once the bound rendition reaches that keyframe's time, or has gone.
+	fn poll_switching(&mut self, waiter: &kio::Waiter) -> anyhow::Result<()> {
+		let sent = self.last_video_pts;
+		let Some(next) = self.switching.as_mut() else {
+			return Ok(());
+		};
+		while next.pending.is_none() && !next.finished {
+			let read = match next.source.poll_read(waiter) {
+				Poll::Ready(Ok(read)) => Poll::Ready(read),
+				Poll::Pending => Poll::Pending,
+				Poll::Ready(Err(err)) => {
+					// Only the rendition being switched to failed: carry on with the bound one.
+					tracing::warn!(rendition = %next.name, %err, "FLV video rendition failed before it could be switched to");
+					self.end_switch();
+					return Ok(());
+				}
+			};
+			match read {
+				Poll::Ready(Some(frame)) => {
+					let ts = frame_timestamp_ms(&frame)?;
+					self.switch_seen = self.switch_seen.max(Some(ts));
+					self.switch_stalled = None;
+					// Up to a keyframe a decoder can start from, after what was sent.
+					if !frame.keyframe || !next.source.header_ready() {
+						continue;
+					}
+					if sent.is_some_and(|sent| ts <= sent) {
+						continue;
+					}
+					next.pending = Some(frame);
+				}
+				Poll::Ready(None) => next.finished = true,
+				Poll::Pending => break,
+			}
+		}
+		let at = match &next.pending {
+			Some(frame) => frame_timestamp_ms(frame)?,
+			None if next.finished => {
+				tracing::warn!(rendition = %next.name, "FLV video rendition ended before it could be switched to");
+				self.end_switch();
+				return Ok(());
+			}
+			None => return Ok(()),
+		};
+
+		let bound = &self.video[0];
+		let gone = bound.finished
+			|| !self
+				.latest
+				.as_ref()
+				.is_some_and(|catalog| catalog.video.renditions.contains_key(&bound.name));
+		let reached = match &bound.pending {
+			Some(frame) => frame_timestamp_ms(frame)? >= at,
+			None => false,
+		};
+		if gone || reached {
+			let mut next = self.switching.take().expect("switching rendition");
+			self.end_switch();
+			let bound = &self.video[0];
+			next.last_dts = bound.last_dts;
+			tracing::info!(from = %bound.name, to = %next.name, at, "switched FLV video rendition");
+			self.video[0] = next;
+		}
+		Ok(())
+	}
+
+	/// Where the stream is held for the rendition being switched to: up to the latest it has read of
+	/// that rendition, while it is close behind and has yet to reach a keyframe. Gives the switch up
+	/// when that rendition stops.
+	fn switch_hold(&mut self) -> anyhow::Result<Option<u32>> {
+		let (Some(next), Some(seen)) = (&self.switching, self.switch_seen) else {
+			return Ok(None);
+		};
+		let ahead = match self.video.first().and_then(|bound| bound.pending.as_ref()) {
+			Some(frame) => frame_timestamp_ms(frame)?.checked_sub(seen),
+			None => None,
+		};
+		if next.pending.is_some() || !ahead.is_some_and(|ahead| ahead > 0 && ahead <= SWITCH_HOLD_MS) {
+			self.switch_stalled = None;
+			return Ok(None);
+		}
+		let since = *self.switch_stalled.get_or_insert_with(std::time::Instant::now);
+		if since.elapsed() >= SWITCH_STALL {
+			tracing::warn!(rendition = %next.name, "FLV video rendition stopped before it could be switched to");
+			self.end_switch();
+			return Ok(None);
+		}
+		Ok(Some(seen))
+	}
+
+	/// Forget the rendition being switched to.
+	fn end_switch(&mut self) {
+		self.switching = None;
+		self.switch_seen = None;
+		self.switch_stalled = None;
 	}
 
 	fn bind_audio(&mut self, catalog: &Catalog) -> anyhow::Result<()> {
@@ -429,6 +675,7 @@ impl Export {
 				fallback_description: None,
 				dts_reserve: 0,
 				last_dts: None,
+				inband_params: false,
 			});
 		}
 		Ok(())
@@ -477,10 +724,13 @@ impl Export {
 	/// Pick the track with the smallest pending FLV tag timestamp. Returns whether
 	/// it's a video track and its index within that kind, or `None` if no frame is
 	/// pending. Video wins ties, matching the single-track interleave.
-	fn pick_next_track(&self) -> anyhow::Result<Option<(bool, usize)>> {
+	fn pick_next_track(&self, hold: Option<u32>) -> anyhow::Result<Option<(bool, usize)>> {
 		let mut best: Option<(u32, bool, usize)> = None;
 		for (index, track) in self.video.iter().enumerate() {
 			if let Some(frame) = &track.pending {
+				if hold.is_some_and(|hold| frame_timestamp_ms(frame).is_ok_and(|pts| pts > hold)) {
+					continue;
+				}
 				let ts = track.tag_timestamp(frame)?;
 				if best.is_none_or(|(b, _, _)| ts < b) {
 					best = Some((ts, true, index));
@@ -490,6 +740,9 @@ impl Export {
 		for (index, track) in self.audio.iter().enumerate() {
 			if let Some(frame) = &track.pending {
 				let ts = frame_timestamp_ms(frame)?;
+				if hold.is_some_and(|hold| ts > hold) {
+					continue;
+				}
 				if best.is_none_or(|(b, _, _)| ts < b) {
 					best = Some((ts, false, index));
 				}
@@ -551,7 +804,14 @@ impl Export {
 			if flavor.has_composition_time() {
 				track.last_dts = Some(timestamp_ms);
 			}
-			body.put_slice(&frame.payload);
+			if flavor == Flavor::Avc && !multitrack && track.inband_params && frame.keyframe {
+				let record = track.config_record()?.context("switched H.264 rendition has no avcC")?;
+				let header = self.header_video_record.as_deref().context("FLV header has no avcC")?;
+				body.put_slice(&with_parameter_sets(&frame.payload, record, header)?);
+			} else {
+				body.put_slice(&frame.payload);
+			}
+			self.last_video_pts = Some(pts_ms);
 			write_tag(&mut out, TAG_VIDEO, timestamp_ms, &body)?;
 		} else {
 			let track = &self.audio[index];
@@ -688,6 +948,73 @@ fn ensure_legacy(container: &Container, kind: &str, name: &str) -> anyhow::Resul
 			unknown.kind().unwrap_or("<missing>")
 		),
 	}
+}
+
+/// Whether a single-track FLV stream can carry this rendition.
+fn flv_carries(config: &hang::catalog::VideoConfig) -> bool {
+	video_flavor(config).is_ok() && matches!(config.container, Container::Legacy | Container::Loc)
+}
+
+/// The rendition a single-track stream sends for a picture drawn at `target`: the smallest FLV
+/// can carry that is at least that large, the largest when none is, and the best with no target.
+fn choose_video(catalog: &Catalog, target: Option<VideoTarget>) -> Option<String> {
+	let carried: Vec<_> = catalog
+		.video
+		.ranked()
+		.filter(|(_, config)| flv_carries(config))
+		.collect();
+	let suits = |config: &hang::catalog::VideoConfig| match (target, config.coded_width, config.coded_height) {
+		// Within 2%, so a size rounded from another aspect ratio still counts.
+		(Some(target), Some(width), Some(height)) => {
+			u64::from(width) * 50 >= u64::from(target.width) * 49
+				&& u64::from(height) * 50 >= u64::from(target.height) * 49
+		}
+		_ => false,
+	};
+	// Ranked largest first, so the last that suits is the smallest that does.
+	let chosen = match target {
+		Some(_) => carried.iter().rev().find(|(_, config)| suits(config)),
+		None => None,
+	};
+	chosen.or(carried.first()).map(|(name, _)| (*name).clone())
+}
+
+/// An H.264 access unit with `record`'s parameter sets put in front, in the NAL length size of
+/// the header's config record `header`, which the stream's samples are read with.
+fn with_parameter_sets(payload: &[u8], record: &[u8], header: &[u8]) -> anyhow::Result<Bytes> {
+	let (length_size, params) = crate::codec::h264::avcc_params(record)?;
+	let (out_size, _) = crate::codec::h264::avcc_params(header)?;
+	let mut out = BytesMut::with_capacity(payload.len() + params.iter().map(|p| p.len() + 4).sum::<usize>());
+	for nal in &params {
+		put_nal_length(&mut out, out_size, nal.len())?;
+		out.put_slice(nal);
+	}
+	if length_size == out_size {
+		out.put_slice(payload);
+		return Ok(out.freeze());
+	}
+	let mut rest = payload;
+	while !rest.is_empty() {
+		anyhow::ensure!(rest.len() >= length_size, "truncated H.264 NAL length");
+		let len = rest[..length_size]
+			.iter()
+			.fold(0usize, |len, byte| (len << 8) | usize::from(*byte));
+		rest = &rest[length_size..];
+		anyhow::ensure!(rest.len() >= len, "H.264 NAL exceeds its access unit");
+		put_nal_length(&mut out, out_size, len)?;
+		out.put_slice(&rest[..len]);
+		rest = &rest[len..];
+	}
+	Ok(out.freeze())
+}
+
+fn put_nal_length(out: &mut BytesMut, size: usize, len: usize) -> anyhow::Result<()> {
+	anyhow::ensure!(
+		(1..=4).contains(&size) && (size == 4 || len < 1 << (8 * size)),
+		"H.264 NAL too long for its length field"
+	);
+	out.put_slice(&(len as u32).to_be_bytes()[4 - size..]);
+	Ok(())
 }
 
 fn video_flavor(config: &hang::catalog::VideoConfig) -> anyhow::Result<Flavor> {

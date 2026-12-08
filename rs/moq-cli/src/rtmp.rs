@@ -86,6 +86,12 @@ pub struct ExportArgs {
 	/// The released spelling of [`Self::max_age`].
 	#[usage(long = "latency-max", hide = true)]
 	pub(crate) latency_max: Option<crate::duration::Duration>,
+
+	/// A Server-Sent Events URL telling the size the picture is drawn at, as `target` events of
+	/// `{"width":W,"height":H}` (or `null` for the best). The rendition sent is the smallest at least
+	/// that large, switched at a keyframe when the size changes. `--connect` only.
+	#[usage(long, value_name = "URL")]
+	pub control: Option<Url>,
 }
 
 /// Accept incoming RTMP publishes into the Origin as `target.name`; reject plays (import).
@@ -186,8 +192,10 @@ pub async fn connect_export(
 	url: Url,
 	name: String,
 	max_age: Duration,
+	control: Option<Url>,
 ) -> anyhow::Result<()> {
 	let (addr, app, key) = parse_url(&url).await?;
+	let mut video_target = control.map(crate::control::follow);
 	// Confirm the broadcast is reachable (and wait for it to be announced) before dialing;
 	// the FLV export re-resolves it (and any referenced sibling broadcast) through the origin.
 	origin
@@ -199,7 +207,13 @@ pub async fn connect_export(
 	tracing::info!(%addr, %app, %name, "RTMP client pushing");
 	notify_ready();
 
-	let client = Client::connect(addr, &app).await?.with_export_max_age(max_age);
+	if let Some(target) = video_target.as_mut() {
+		crate::control::first(target).await;
+	}
+	let mut client = Client::connect(addr, &app).await?.with_export_max_age(max_age);
+	if let Some(target) = video_target {
+		client = client.with_export_video_target(target);
+	}
 	Ok(client.publish(&key, origin, &name).await?)
 }
 

@@ -665,6 +665,10 @@ async fn forward(
 	linger: Duration,
 ) -> anyhow::Result<()> {
 	let demand = track.demand();
+	// The latest timestamp forwarded. A new subscription to the transcoder starts with the groups it
+	// still holds from the last time this size was made, which went out then, and sending them again
+	// would take the track back in time.
+	let mut forwarded: Option<moq_net::Timestamp> = None;
 	loop {
 		demand.used().await?;
 		let theirs = following.borrow_and_update().get(&name).cloned();
@@ -718,10 +722,26 @@ async fn forward(
 				}
 			};
 			let Some(mut group) = group else { break };
+			let first = match group.read_frame().await {
+				Ok(Some(frame)) => frame,
+				Ok(None) => continue,
+				Err(err) => {
+					tracing::debug!(%name, %err, "a group of the transcoder's was cut short");
+					continue;
+				}
+			};
+			if forwarded.is_some_and(|forwarded| first.timestamp <= forwarded) {
+				continue;
+			}
 			let mut out = track.append_group()?;
+			forwarded = Some(first.timestamp);
+			out.write_frame(first.timestamp, first.payload)?;
 			loop {
 				match group.read_frame().await {
-					Ok(Some(frame)) => out.write_frame(frame.timestamp, frame.payload)?,
+					Ok(Some(frame)) => {
+						forwarded = forwarded.max(Some(frame.timestamp));
+						out.write_frame(frame.timestamp, frame.payload)?;
+					}
 					Ok(None) => break,
 					Err(err) => {
 						// Cut short: what was forwarded of it stands, and the next group starts afresh.

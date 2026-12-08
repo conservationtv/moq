@@ -4454,7 +4454,7 @@ dependencies = [
 
 [[package]]
 name = "moq-cli"
-version = "0.14.20-ctv.1"
+version = "0.14.20-ctv.2"
 dependencies = [
  "anyhow",
  "axum",

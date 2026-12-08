@@ -34,7 +34,7 @@ use crate::rml::sessions::{
 };
 use crate::rml::time::RtmpTimestamp;
 use bytes::Bytes;
-use moq_mux::container::flv::{Export as FlvExport, Import as FlvImport};
+use moq_mux::container::flv::{Export as FlvExport, Import as FlvImport, VideoTarget};
 use moq_net::origin;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -70,6 +70,9 @@ pub struct Client<S = TcpStream> {
 	/// How long [`publish`](Self::publish)'s FLV muxer waits for a stalled group
 	/// before skipping. Defaults to [`DEFAULT_MAX_AGE`](crate::DEFAULT_MAX_AGE).
 	export_max_age: Duration,
+	/// The size [`publish`](Self::publish)'s picture is drawn at, as it changes, which chooses
+	/// the video rendition sent (conservation.tv).
+	export_video_target: Option<tokio::sync::watch::Receiver<Option<VideoTarget>>>,
 	/// Retention declared on the media tracks [`pull`](Self::pull) publishes, or `None`
 	/// for hang's own default.
 	import_max_age: Option<Duration>,
@@ -154,6 +157,7 @@ impl<S: Stream> Client<S> {
 			work,
 			app: app.to_string(),
 			export_max_age: crate::DEFAULT_MAX_AGE,
+			export_video_target: None,
 			import_max_age: None,
 			import_bandwidth: moq_net::bandwidth::Allocator::unlimited(),
 		})
@@ -165,6 +169,14 @@ impl<S: Stream> Client<S> {
 	/// [`Duration::ZERO`] to drop stale groups aggressively.
 	pub fn with_export_max_age(mut self, max_age: Duration) -> Self {
 		self.export_max_age = max_age;
+		self
+	}
+
+	/// Follow the size [`publish`](Self::publish)'s picture is drawn at: the video rendition sent
+	/// is the smallest at least that large, switched mid-stream at a keyframe as `target` changes
+	/// (see [`FlvExport::set_video_target`]). `None` in the channel sends the best rendition.
+	pub fn with_export_video_target(mut self, target: tokio::sync::watch::Receiver<Option<VideoTarget>>) -> Self {
+		self.export_video_target = Some(target);
 		self
 	}
 
@@ -231,10 +243,17 @@ impl<S: Stream> Client<S> {
 			.await
 			.map_err(|e| anyhow::anyhow!("init FLV export: {e}"))?
 			.with_max_age(self.export_max_age);
+		let mut video_target = self.export_video_target.take();
+		if let Some(target) = video_target.as_mut() {
+			let initial = *target.borrow_and_update();
+			export.set_video_target(initial)?;
+		}
 		let mut tags = flv::TagReader::new();
 		let mut buffer = [0u8; READ_BUFFER];
 
 		loop {
+			// A stream held for a rendition being switched to gives it up then, if nothing wakes it first.
+			let switch_deadline = export.switch_deadline();
 			tokio::select! {
 				// Media from the broadcast: split into tags and publish each one.
 				chunk = export.next() => match chunk? {
@@ -256,6 +275,12 @@ impl<S: Stream> Client<S> {
 					// Broadcast ended.
 					None => break,
 				},
+				// Poll the export again, to give up a stalled switch.
+				_ = sleep_until(switch_deadline) => {}
+				// The picture's drawn size changed: send the rendition that suits it.
+				Some(target) = video_target_changed(&mut video_target) => {
+					export.set_video_target(target)?;
+				}
 				// Server input (acks, pings): feed the session so it stays healthy.
 				res = self.stream.read(&mut buffer) => {
 					let n = res?;
@@ -586,6 +611,28 @@ impl Publisher {
 	fn abort(self, err: moq_net::Error) {
 		self.importer.abort(err);
 		self.broadcast.close();
+	}
+}
+
+/// The next drawn size from `target`, or never once there is none to follow.
+async fn video_target_changed(
+	target: &mut Option<tokio::sync::watch::Receiver<Option<VideoTarget>>>,
+) -> Option<Option<VideoTarget>> {
+	let Some(receiver) = target.as_mut() else {
+		return std::future::pending().await;
+	};
+	if receiver.changed().await.is_err() {
+		*target = None;
+		return None;
+	}
+	Some(*receiver.borrow_and_update())
+}
+
+/// Sleep until `deadline`, or forever without one.
+async fn sleep_until(deadline: Option<std::time::Instant>) {
+	match deadline {
+		Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+		None => std::future::pending().await,
 	}
 }
 

@@ -7,6 +7,7 @@
 mod args;
 mod auth;
 mod complete;
+mod control;
 #[cfg(feature = "capture")]
 mod devices;
 mod duration;
@@ -761,10 +762,11 @@ fn spawn_export(
 			ExportSink::Rtmp(rtmp) => {
 				let max_age = rtmp.max_age.into_std();
 				if let Some(addr) = rtmp.endpoint.listen {
+					anyhow::ensure!(rtmp.control.is_none(), "export rtmp --control needs --connect");
 					let name = require_broadcast(name, "export rtmp --listen")?;
 					tasks.spawn(rtmp::listen_export(origin.consume(), addr, name, max_age));
 				} else if let Some(url) = rtmp.endpoint.connect {
-					tasks.spawn(rtmp::connect_export(origin.consume(), url, name, max_age));
+					tasks.spawn(rtmp::connect_export(origin.consume(), url, name, max_age, rtmp.control));
 				}
 			}
 			ExportSink::Srt(srt) => {

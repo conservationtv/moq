@@ -41,6 +41,29 @@ The code is in `rs/moq-cli/src/ladder.rs`. It needs two small library additions:
   none.
 - `moq-rtmp`: `Client::pull_into`, with the `TagSink` trait, which pulls a play into something other than an FLV import.
 
+### The picture size an RTMP export sends (`export rtmp --control`)
+
+`export rtmp --connect … --control URL` sends the rendition that suits the size its picture is drawn at, and switches
+renditions mid-stream when that size changes, so whoever reads the stream (OBS, through MediaMTX) never reconnects.
+
+- `URL` serves [Server-Sent Events](https://html.spec.whatwg.org/multipage/server-sent-events.html). Each `target`
+  event's data is `{"width":W,"height":H}`, or `null` for the best rendition. The latest one stands. The stream is
+  reconnected when it ends, after the server's `retry:` or a backoff, and the last size holds meanwhile. The export
+  waits up to a second for the first size before it starts.
+- The rendition sent is the smallest at least that large in both dimensions (within 2%), or the largest when none is.
+- A switch reads the new rendition beside the old one until its first keyframe after what was sent, and carries on
+  from there. While the new rendition is close behind (a size made from the stream's), the stream is held back to it,
+  so it can catch up. A rendition that stops or fails is given up on, and the old one carries on.
+- Only between H.264 renditions of a single-track stream. A keyframe of a rendition switched to carries its SPS and
+  PPS in band, so the sequence header sent first needn't change. FFmpeg (so OBS's media source) and MediaMTX follow a
+  size change that way.
+
+The code is `Export::set_video_target` in `moq-mux` (`container/flv/export.rs`), `Client::with_export_video_target` in
+`moq-rtmp`, and the SSE client in `rs/moq-cli/src/control.rs`.
+
+A made size wanted again no longer has the groups it sent last time forwarded a second time (`ladder.rs`), which took
+its track back in time and failed a reader.
+
 ### `moq encoder`
 
 `moq encoder` prints the H.264 encoder that `--size` would use, as JSON: `{"encoder":"videotoolbox","hardware":true}`.
