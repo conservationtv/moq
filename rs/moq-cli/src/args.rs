@@ -308,6 +308,12 @@ impl Invocation {
 	/// Called before anything binds a port or dials out, so a refused invocation has
 	/// no side effects to unwind.
 	pub fn validate(&self) -> anyhow::Result<()> {
+		// conservation.tv: a secret on the command line is in every process listing.
+		anyhow::ensure!(
+			!self.given.iter().any(|flag| flag.longs.contains(&"socket-secret")),
+			"the socket secret is read from {}, never an argument",
+			crate::socket::SECRET_VAR
+		);
 		if !self.stages.iter().all(Command::is_stageable) {
 			let listener_settings = self.given.iter().filter(|flag| flag.longs.contains(&"drain-timeout"));
 			if let Some(flags) = Self::names(listener_settings) {
@@ -526,6 +532,11 @@ pub struct MoqSide {
 	/// Drain accepted sessions for up to this long after SIGINT or SIGTERM; defaults to 10s.
 	#[usage(long, env = "MOQ_DRAIN_TIMEOUT", help_heading = "MoQ")]
 	pub drain_timeout: Option<moq_tokio::cli::Duration>,
+
+	/// conservation.tv: the sockets the agent hosts for this process (`--relays-socket`, `--status-socket`), and
+	/// `MOQ_SOCKET_SECRET`, declared here so every verb's parse knows the variable.
+	#[usage(flatten)]
+	pub sockets: crate::socket::Args,
 }
 
 impl MoqSide {
@@ -589,9 +600,10 @@ impl MoqSide {
 	/// `devices` is exempt.
 	pub fn validate(&self) -> anyhow::Result<()> {
 		anyhow::ensure!(
-			self.target.url.is_some() || self.serves() || self.cluster_dials(),
-			"a MoQ side is required: pass --connect <url> to dial a relay, a --listen option to self-host, --cluster-lan to mesh over the LAN, or --cluster-connect to join a cluster"
+			self.target.url.is_some() || self.serves() || self.cluster_dials() || self.sockets.relays.is_some(),
+			"a MoQ side is required: pass --connect <url> to dial a relay, a --listen option to self-host, --cluster-lan to mesh over the LAN, --cluster-connect to join a cluster, or --relays-socket to hold the relays an agent sends"
 		);
+		self.validate_sockets()?;
 		// The `--connect` client and the cluster's WAN dials each bind
 		// `--connect-bind` for QUIC, so a fixed port would collide halfway through startup.
 		anyhow::ensure!(
@@ -612,6 +624,38 @@ impl MoqSide {
 		);
 		if !self.auth.is_empty() {
 			self.auth.validate(self.client_ca())?;
+		}
+		Ok(())
+	}
+
+	/// conservation.tv: refuse a socket flag that cannot work, before anything connects.
+	fn validate_sockets(&self) -> anyhow::Result<()> {
+		let sockets = &self.sockets;
+		if sockets.relays.is_some() {
+			anyhow::ensure!(
+				self.target.url.is_none(),
+				"--relays-socket holds the relays itself: drop --connect (unset MOQ_CONNECT if it supplies the URL)"
+			);
+			// A shared cluster token would be presented on an entry whose own token is empty.
+			for (set, flag) in [
+				(!self.cluster.connect.is_empty(), "--cluster-connect"),
+				(self.cluster.api.url.is_some(), "--cluster-api-url"),
+				(self.cluster.token.is_some(), "--cluster-token"),
+			] {
+				anyhow::ensure!(!set, "--relays-socket is this process's only peer list: drop {flag}");
+			}
+		}
+		anyhow::ensure!(
+			sockets.status.is_none() || sockets.relays.is_some(),
+			"--status-socket reports the sessions --relays-socket holds"
+		);
+		if sockets.secret().is_none() {
+			for (set, flag) in [
+				(sockets.relays.is_some(), "--relays-socket"),
+				(sockets.status.is_some(), "--status-socket"),
+			] {
+				anyhow::ensure!(!set, "{} is required by {flag}", crate::socket::SECRET_VAR);
+			}
 		}
 		Ok(())
 	}
@@ -3316,6 +3360,165 @@ mod tests {
 		for (long, choices) in &mut found {
 			choices.sort_unstable();
 			assert_eq!(choices, &expected, "--{long} is out of step with moq-net's versions");
+		}
+	}
+
+	// ---------------------------------------------------------- conservation.tv: the agent's sockets
+
+	/// The command line the agent runs a publisher with, minus its source.
+	fn sockets(extra: &[&str]) -> Result<Invocation, ParseError> {
+		let mut argv = vec![
+			"moq",
+			"--relays-socket",
+			"/tmp/ctv-x/r.sock",
+			"--status-socket",
+			"/tmp/ctv-x/s.sock",
+			"--connect-version",
+			"moq-lite-07",
+		];
+		argv.extend_from_slice(extra);
+		argv.extend_from_slice(&["import", "--broadcast", "live.hang", "flv"]);
+		Invocation::try_parse_from(argv)
+	}
+
+	/// The sockets are a MoQ side on their own, given the secret, and every refusal of the table in
+	/// `CONSERVATIONTV.md` stops a run before it connects.
+	#[test]
+	fn the_sockets_are_a_moq_side_and_refuse_what_cannot_work() {
+		if !test_env::Env::without(&["MOQ_CONNECT", "MOQ_RELAYS_SOCKET", "MOQ_STATUS_SOCKET"])
+			.set("MOQ_SOCKET_SECRET", "s3cret")
+			.isolate()
+		{
+			return;
+		}
+		let cli = sockets(&[]).expect("parse");
+		cli.validate().expect("the stages are fine");
+		cli.moq.validate().expect("the sockets are a MoQ side");
+		assert_eq!(
+			cli.moq.sockets.relays.as_deref(),
+			Some(std::path::Path::new("/tmp/ctv-x/r.sock"))
+		);
+		assert!(cli.moq.sockets.secret().is_some());
+
+		for (extra, expected) in [
+			(
+				&["--connect", "https://relay.example"][..],
+				"--relays-socket holds the relays itself: drop --connect",
+			),
+			(
+				&["--cluster-connect", "https://relay.example"][..],
+				"only peer list: drop --cluster-connect",
+			),
+			(
+				&["--cluster-api-url", "https://api.example/peers"][..],
+				"only peer list: drop --cluster-api-url",
+			),
+			(
+				&["--cluster-token", "/tmp/cluster.jwt"][..],
+				"only peer list: drop --cluster-token",
+			),
+		] {
+			let err = sockets(extra).expect("parse").moq.validate().unwrap_err().to_string();
+			assert!(err.contains(expected), "{extra:?}: {err}");
+		}
+
+		// A status socket alone has no sessions to report.
+		let cli = Invocation::try_parse_from([
+			"moq",
+			"--status-socket",
+			"/tmp/s.sock",
+			"--connect",
+			"https://relay.example",
+			"import",
+			"flv",
+		])
+		.unwrap();
+		let err = cli.moq.validate().unwrap_err().to_string();
+		assert!(
+			err.contains("--status-socket reports the sessions --relays-socket holds"),
+			"{err}"
+		);
+
+		// Typed, the secret is in every process listing.
+		let Err(err) = sockets(&["--socket-secret", "s3cret"]).expect("parse").validate() else {
+			panic!("a typed secret was accepted");
+		};
+		assert!(
+			err.to_string()
+				.contains("read from MOQ_SOCKET_SECRET, never an argument"),
+			"{err}"
+		);
+	}
+
+	/// The variables the agent sets reach the parse the same as the flags.
+	#[test]
+	fn the_sockets_are_read_from_the_environment() {
+		if !test_env::Env::without(&["MOQ_CONNECT"])
+			.set("MOQ_SOCKET_SECRET", "s3cret")
+			.set("MOQ_RELAYS_SOCKET", "/tmp/ctv-x/r.sock")
+			.set("MOQ_STATUS_SOCKET", "/tmp/ctv-x/s.sock")
+			.isolate()
+		{
+			return;
+		}
+		let cli = Invocation::try_parse_from(["moq", "--broadcast", "b", "export", "flv"]).unwrap();
+		cli.moq.validate().expect("a MoQ side");
+		assert!(cli.moq.sockets.status.is_some());
+	}
+
+	/// Without the secret, a socket cannot be opened: refused before anything connects.
+	#[test]
+	fn a_socket_needs_the_secret() {
+		if !test_env::Env::without(&[
+			"MOQ_SOCKET_SECRET",
+			"MOQ_CONNECT",
+			"MOQ_RELAYS_SOCKET",
+			"MOQ_STATUS_SOCKET",
+		])
+		.isolate()
+		{
+			return;
+		}
+		let err = sockets(&[]).unwrap().moq.validate().unwrap_err().to_string();
+		assert!(
+			err.contains("MOQ_SOCKET_SECRET is required by --relays-socket"),
+			"{err}"
+		);
+	}
+
+	/// An empty secret is no secret.
+	#[test]
+	fn an_empty_secret_is_none() {
+		if !test_env::Env::without(&["MOQ_CONNECT", "MOQ_RELAYS_SOCKET", "MOQ_STATUS_SOCKET"])
+			.set("MOQ_SOCKET_SECRET", "")
+			.isolate()
+		{
+			return;
+		}
+		let err = sockets(&[]).unwrap().moq.validate().unwrap_err().to_string();
+		assert!(
+			err.contains("MOQ_SOCKET_SECRET is required by --relays-socket"),
+			"{err}"
+		);
+	}
+
+	/// The agent puts the secret in the environment of every `moq` it runs, the local verbs included, which must
+	/// neither refuse the variable nor take it for a MoQ side.
+	#[test]
+	fn the_secret_alone_breaks_no_local_verb() {
+		if !test_env::Env::without(&["MOQ_CONNECT", "MOQ_RELAYS_SOCKET", "MOQ_STATUS_SOCKET"])
+			.set("MOQ_SOCKET_SECRET", "s3cret")
+			.isolate()
+		{
+			return;
+		}
+		let mut verbs = vec![vec!["moq", "auth", "generate"]];
+		#[cfg(feature = "transcode")]
+		verbs.push(vec!["moq", "encoder"]);
+		for argv in verbs {
+			let cli = Invocation::try_parse_from(argv.clone()).unwrap_or_else(|err| panic!("{argv:?}: {err}"));
+			cli.validate().unwrap();
+			cli.reject(argv[1]).unwrap();
 		}
 	}
 }

@@ -20,6 +20,9 @@ mod repair;
 mod report;
 mod rtmp;
 mod rtsp;
+// conservation.tv: the agent's sockets.
+#[allow(dead_code, reason = "the sockets are opened from the next commit on")]
+mod socket;
 mod srt;
 mod subscribe;
 #[cfg(feature = "transcode")]

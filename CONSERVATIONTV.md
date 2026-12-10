@@ -44,3 +44,31 @@ stdout, and exits 0 whether one opens or not:
 
 It is a local verb: it binds no transport and refuses a typed MoQ side. The agent reports it in `status.get`
 (`apps/agent/core/src/binaries/encoder.ts`). The code is `encoder_report` in `rs/moq-cli/src/transcode.rs`.
+
+### The agent's sockets (`--relays-socket`, `--status-socket`, `MOQ_SOCKET_SECRET`)
+
+The agent hosts a local socket per use for each `moq` it runs (`apps/agent/core/src/gateway/streams/sockets.ts`): a
+Unix socket on macOS and Linux, a named pipe on Windows. The CLI connects to it (`rs/moq-cli/src/socket.rs`):
+
+| Step | Bytes |
+| --- | --- |
+| The CLI's first write | `MOQ_SOCKET_SECRET` then `\n`; nothing before it, no `\r` |
+| Agent → CLI (`--relays-socket`, `--rendition-selection-socket`) | The agent's latest value at once, if it has one, and each later value: one compact JSON value and `\n`. The CLI keeps the latest that parsed; a line that does not parse is logged (never its content) and skipped. |
+| CLI → agent (`--status-socket`) | One JSON object and `\n` per status, under 4,096 bytes. Each link's latest line is sent again on every reconnect, so an agent that restarted hears the current state. |
+
+A socket that closes, or is not there yet, is reconnected forever, backing off from 100 ms to 2 s: its path is fixed for
+the process. The flag's value is opened exactly as the agent names it (`MoqSockets.pathOf()`), a path on POSIX and
+`\\.\pipe\ctv-…` on Windows, with tokio's own Unix socket and named pipe clients (no `interprocess` dependency).
+
+`--relays-socket` and `--status-socket` (`MOQ_RELAYS_SOCKET`, `MOQ_STATUS_SOCKET`) are MoQ-side flags, written before
+the verb. `MOQ_SOCKET_SECRET` is declared as a hidden flag's variable: upstream's parser refuses any `MOQ_*` variable no
+flag declares, and the agent puts the secret in the environment of every `moq` it runs, `moq encoder` included. They are
+refused, before anything connects, when:
+
+| Condition | Error |
+| --- | --- |
+| `--relays-socket` with `--connect` (or `MOQ_CONNECT`) | `--relays-socket holds the relays itself: drop --connect …` |
+| `--relays-socket` with `--cluster-connect`, `--cluster-api-url` or `--cluster-token` | `--relays-socket is this process's only peer list: drop <flag>` |
+| `--status-socket` without `--relays-socket` | `--status-socket reports the sessions --relays-socket holds` |
+| a socket flag without a non-empty `MOQ_SOCKET_SECRET` | `MOQ_SOCKET_SECRET is required by --<flag>` |
+| `--socket-secret` typed | `the socket secret is read from MOQ_SOCKET_SECRET, never an argument` |
