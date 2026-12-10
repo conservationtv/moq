@@ -24,8 +24,12 @@ use crate::auth;
 
 /// Dynamic cluster peer-list configuration.
 pub mod api;
+// conservation.tv: a peer list fed by the embedding process, and what its links report.
+mod feed;
 mod key;
 pub mod listen;
+
+pub use feed::{Feed, LinkEvent, LinkState, Refusal, Uplink};
 
 pub(crate) use key::PeerKey;
 
@@ -1109,6 +1113,10 @@ pub struct Options {
 	/// see [`moq_tokio::client::Sim`]. `None` dials over sockets.
 	#[cfg(feature = "test-support")]
 	pub sim: Option<moq_tokio::client::Sim>,
+
+	/// conservation.tv: a peer list supplied by the embedding process, dialed as a `--cluster-api-url` list is, and
+	/// told what each link sees. `None` takes peers from the config alone.
+	pub feed: Option<Feed>,
 }
 
 impl Options {
@@ -1118,6 +1126,12 @@ impl Options {
 			config,
 			..Default::default()
 		}
+	}
+
+	/// conservation.tv: dial the peers `feed` supplies, and report each link to it.
+	pub fn with_feed(mut self, feed: Feed) -> Self {
+		self.feed = Some(feed);
+		self
 	}
 
 	/// Use this resolved cache when constructing the origin.
@@ -1597,6 +1611,9 @@ pub(crate) struct Shared {
 
 	/// Where the relay's own stats publisher writes, when enabled.
 	stats_paths: Option<StatsPaths>,
+
+	/// conservation.tv: see [`Options::feed`].
+	feed: Option<Feed>,
 }
 
 /// Where a relay's stats live on its origin.
@@ -1682,6 +1699,7 @@ impl Cluster {
 			shutdown,
 			#[cfg(feature = "test-support")]
 			sim,
+			feed,
 		} = options;
 		let deprecated = config.deprecated();
 		anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
@@ -1756,6 +1774,7 @@ impl Cluster {
 				critical: Default::default(),
 				stats_paths,
 				stats_producer,
+				feed,
 			}),
 		};
 		Ok((cluster, Driver { work }))
@@ -2097,7 +2116,9 @@ impl Cluster {
 		}
 
 		let statics = self.shared.config.dials_statics();
-		let can_dial = statics || lan;
+		// conservation.tv: a fed cluster dials what it is fed. `statics` stays false, so each link gets its own client
+		// and source port, which is what failing over between two relays wants.
+		let can_dial = statics || lan || self.shared.feed.is_some();
 		if !can_dial {
 			tracing::info!("no cluster peers configured; running standalone");
 			return Ok(Started {
@@ -2238,6 +2259,15 @@ impl Cluster {
 			// Its ending is ordinary: it only stops when updates are disabled.
 			mesh.sources.push(Child::new("cluster.api.url reconciler", async move {
 				Self::run_connect_api(source, node, commands, http).await;
+				Ok(())
+			}));
+		}
+
+		// conservation.tv: the embedder's peer list, reconciled as an `api.url` list is.
+		if let Some(feed) = self.shared.feed.clone() {
+			let commands = commands.clone();
+			mesh.sources.push(Child::new("relays feed", async move {
+				Self::run_feed(feed.peers, commands).await;
 				Ok(())
 			}));
 		}
@@ -2432,6 +2462,41 @@ impl Cluster {
 		serde_json::from_str(&body).context("cluster.api.url response is not a JSON array of peers")
 	}
 
+	/// conservation.tv: reconcile each peer list the embedder supplies. Never finishes, or [`Mesh::poll`] would resolve
+	/// once the dials end: a feed whose sender is gone keeps the last list.
+	async fn run_feed(mut peers: tokio::sync::watch::Receiver<Option<Vec<Peer>>>, commands: DialCommands) {
+		const UNFED: Duration = Duration::from_secs(10);
+		let first = async {
+			if peers.wait_for(Option::is_some).await.is_err() {
+				std::future::pending::<()>().await;
+			}
+		};
+		tokio::select! {
+			() = first => {}
+			() = kio::clock::sleep(UNFED) => {
+				tracing::warn!("no relays have been supplied yet; nothing is dialed until they are");
+			}
+		}
+		loop {
+			let list = peers.borrow_and_update().clone();
+			if let Some(list) = list {
+				match parse_peer_list(list) {
+					Ok(desired) => {
+						let _ = commands.try_push(DialCommand::Api(desired));
+					}
+					// Never the list itself: it carries tokens. The error names an index, not a token.
+					Err(err) => tracing::warn!(
+						err = format!("{err:#}"),
+						"invalid relays list; keeping the current relays"
+					),
+				}
+			}
+			if peers.changed().await.is_err() {
+				std::future::pending::<()>().await;
+			}
+		}
+	}
+
 	/// Queue a freshly fetched peer list for the dial map to reconcile: dial peers
 	/// that are new and drop API peers that disappeared. An invalid list queues
 	/// nothing, keeping the current dials.
@@ -2470,6 +2535,8 @@ impl Cluster {
 	) -> anyhow::Result<()> {
 		let mut redial = Redial::default();
 		let mut shutdown = self.shared.shutdown.clone();
+		// conservation.tv: what this link reports to the embedder, across every session it dials.
+		let mut reporter = feed::Reporter::new(self.shared.feed.as_ref(), &target.key);
 
 		loop {
 			// A draining relay dials nothing new: its peers would only be drained again.
@@ -2480,12 +2547,13 @@ impl Cluster {
 			let result = match moq_tokio::Addrs::collect(target.addrs()).context("peer advertised no reachable address")
 			{
 				Ok(addrs) => {
-					self.run_remote_once(&addrs, target, &mut credential, dial, &mut connected)
+					self.run_remote_once(&addrs, target, &mut credential, dial, &mut connected, &mut reporter)
 						.await
 				}
 				Err(err) => Err(err),
 			};
 			dial.disconnected();
+			reporter.ended();
 
 			// An attempt ends in an error, its own reconnects having given up, or drained.
 			let err = match result {
@@ -2499,6 +2567,9 @@ impl Cluster {
 				biased;
 				() = shutdown.started() => return Ok(()),
 				() = kio::clock::sleep(wait) => {}
+				// conservation.tv: a new token (or cost) is dialed at once, rather than after a backoff its
+				// predecessor's refusals grew; one that changes nothing waits out the rest.
+				() = credential.changed() => redial = Redial::default(),
 			}
 		}
 	}
@@ -2513,17 +2584,22 @@ impl Cluster {
 		credential: &mut Credential,
 		dial: &crate::nodes::Dial,
 		connected: &mut bool,
+		reporter: &mut feed::Reporter,
 	) -> anyhow::Result<()> {
 		// Each attempt is its own session, so it gets its own id. Matches the span an
 		// accepted connection runs under, so both directions log the same way.
 		let id = self.next_connection_id();
 		// A panic fails this attempt like any other error, so the peer is redialed.
-		moq_tokio::panic::isolate(self.run_remote_session(id, addrs, target, credential, dial, connected))
+		moq_tokio::panic::isolate(self.run_remote_session(id, addrs, target, credential, dial, connected, reporter))
 			.instrument(tracing::info_span!("conn", id))
 			.await
 			.context("cluster peer session panicked")?
 	}
 
+	#[expect(
+		clippy::too_many_arguments,
+		reason = "conservation.tv: the link's reporter joins upstream's seven; each is borrowed from run_remote's loop"
+	)]
 	async fn run_remote_session(
 		&self,
 		id: u64,
@@ -2532,6 +2608,7 @@ impl Cluster {
 		credential: &mut Credential,
 		dial: &crate::nodes::Dial,
 		connected: &mut bool,
+		reporter: &mut feed::Reporter,
 	) -> anyhow::Result<()> {
 		// A LAN peer's URL carries its mDNS credential in the path, so neither the log
 		// line nor the node label below may show the raw URL.
@@ -2610,6 +2687,7 @@ impl Cluster {
 		};
 
 		let mut presented = credential.current();
+		reporter.presenting(&presented);
 		let mut live = connect(id, presented.clone());
 		let mut renewal = Renewal::Settled;
 		// Spaces out replacements the peer keeps refusing, while the live session serves.
@@ -2618,6 +2696,7 @@ impl Cluster {
 		let mut shutdown = self.shared.shutdown.clone();
 		loop {
 			dial.observe(live.id, &live.observation);
+			reporter.observe(&live.observation, &live.monitor, target.cost);
 			*connected |= live.observation.connects > 0;
 			tokio::select! {
 				biased;
@@ -2626,6 +2705,7 @@ impl Cluster {
 					if let Err(err) = changed {
 						// The live session gave up: a replacement already dialed carries on.
 						let Renewal::Replacing(next) = std::mem::replace(&mut renewal, Renewal::Settled) else {
+							reporter.failed(&err);
 							return Err(err.into());
 						};
 						live = *next;
@@ -2640,12 +2720,14 @@ impl Cluster {
 								unreachable!("checked above");
 							};
 							let old = std::mem::replace(&mut live, *next);
+							reporter.accepted();
 							tracing::info!("a session presenting the new token connected; draining the old one");
 							retiring.push(old.retire(dial, self.shared.shutdown.drain_timeout));
 							retry = Redial::default();
 						}
 						Ok(()) => dial.observe(next.id, &next.observation),
 						Err(err) => {
+							reporter.replacement_failed(&err);
 							let wait = retry.next(false, &mut kio::clock::rng());
 							tracing::warn!(%err, ?wait, "the peer refused a session presenting the new token; the current one serves until a retry");
 							renewal = Renewal::Waiting(Box::pin(kio::clock::sleep(wait)));
@@ -2654,12 +2736,14 @@ impl Cluster {
 				}
 				Renewed::Answered(answered) => match answered {
 					Ok(()) => {
+						reporter.accepted();
 						tracing::info!("the peer accepted the new token on the live session");
 						renewal = Renewal::Settled;
 					}
 					// Refused, or a session that carries no token in band (before lite-07):
 					// either way, a new session presenting it is the only way to renew it.
 					Err(err) => {
+						reporter.refused_in_band(&err);
 						tracing::info!(%err, "the live session did not take the new token; dialing a replacement");
 						renewal = Renewal::Replacing(Box::new(connect(self.next_connection_id(), presented.clone())));
 					}
@@ -2674,6 +2758,7 @@ impl Cluster {
 						continue;
 					}
 					presented = tokens;
+					reporter.presenting(&presented);
 					// Every later dial presents them, and the live session tries them in band.
 					let set = live.connecting.tokens();
 					set.set(presented.clone());
@@ -5313,5 +5398,87 @@ mod tests {
 				.verify_lan_credential("anything"),
 			None
 		);
+	}
+
+	// ---------------------------------------------------------- conservation.tv: the relays feed
+
+	/// The next list a feed queued, waiting briefly for it.
+	async fn fed(commands: &DialCommands) -> Option<HashMap<PeerKey, DialTarget>> {
+		for _ in 0..50 {
+			if let Ok(Some(command)) = commands.try_pop() {
+				let DialCommand::Api(desired) = command else {
+					panic!("a feed queues lists only");
+				};
+				return Some(desired);
+			}
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+		None
+	}
+
+	/// A fed list reaches the dial set as an `api.url` list does: each one whole, an invalid one skipped (the last
+	/// good list stands), and an empty one honoured. An empty token presents none.
+	#[tokio::test]
+	async fn the_relays_feed_reconciles_each_list() {
+		let (sender, peers) = tokio::sync::watch::channel(None);
+		let commands = DialCommands::default();
+		let task = tokio::spawn(Cluster::run_feed(peers, commands.clone()));
+		assert!(
+			fed(&commands).await.is_none(),
+			"nothing is dialed before the first list"
+		);
+
+		let placed = Peer::new("https://placed.example/org")
+			.with_cost(1)
+			.with_token("t1")
+			.with_upstream(true);
+		let standby = Peer::new("https://standby.example/org")
+			.with_cost(100)
+			.with_token("")
+			.with_upstream(true);
+		sender.send_replace(Some(vec![placed.clone(), standby.clone()]));
+		let desired = fed(&commands).await.expect("the first list");
+		assert_eq!(desired.len(), 2);
+		let placed_target = &desired[&key("https://placed.example/org")];
+		assert_eq!(placed_target.token.as_deref(), Some("t1"));
+		assert_eq!(placed_target.cost, Some(1));
+		assert!(placed_target.upstream);
+		assert_eq!(
+			desired[&key("https://standby.example/org")].token,
+			None,
+			"an empty token presents none"
+		);
+
+		// Two entries for one URL with different settings: the whole line is refused.
+		let clash = Peer::new("https://placed.example/org")
+			.with_cost(5)
+			.with_token("t1")
+			.with_upstream(true);
+		sender.send_replace(Some(vec![placed.clone(), clash]));
+		assert!(fed(&commands).await.is_none(), "an invalid list changes nothing");
+
+		sender.send_replace(Some(vec![]));
+		assert_eq!(
+			fed(&commands).await.expect("the empty list").len(),
+			0,
+			"[] releases every link"
+		);
+
+		// A feed whose sender is gone keeps the last list, and never ends the mesh.
+		drop(sender);
+		tokio::time::sleep(Duration::from_millis(50)).await;
+		assert!(!task.is_finished());
+		task.abort();
+	}
+
+	/// The agent's own line parses as the feed's peers: `{"url","cost","token","upstream":true}`.
+	#[test]
+	fn the_agents_relays_line_is_a_peer_list() {
+		let line = r#"[{"url":"https://moq.gra1.example/staging/org/delivery","cost":1,"token":"eyJ.a.b","upstream":true},{"url":"https://moq.bhs1.example/staging/org/delivery","cost":100,"token":"","upstream":true}]"#;
+		let peers: Vec<Peer> = serde_json::from_str(line).unwrap();
+		let desired = parse_peer_list(peers).unwrap();
+		assert_eq!(desired.len(), 2);
+		// An unknown field is refused, so a typo is not silently ignored.
+		assert!(serde_json::from_str::<Vec<Peer>>(r#"[{"url":"https://a.example","costs":1}]"#).is_err());
 	}
 }

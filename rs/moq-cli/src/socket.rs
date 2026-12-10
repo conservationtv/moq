@@ -71,11 +71,6 @@ impl Args {
 	pub fn secret(&self) -> Option<Secret> {
 		self.secret.clone().filter(|secret| !secret.is_empty()).map(Secret)
 	}
-
-	/// Whether either socket is named.
-	pub fn any(&self) -> bool {
-		self.relays.is_some() || self.status.is_some()
-	}
 }
 
 /// The agent's socket secret. Never printed: its `Debug` is `…`.
@@ -244,11 +239,6 @@ impl StatusSender {
 		let _ = self.sender.send(status);
 	}
 
-	/// A sender to the same socket, for another task.
-	pub fn sender(&self) -> mpsc::UnboundedSender<Status> {
-		self.sender.clone()
-	}
-
 	/// Stop, giving whatever is queued up to `flush` to be written.
 	pub async fn close(self, flush: Duration) {
 		let Self { sender, task } = self;
@@ -345,6 +335,102 @@ fn remember(latest: &mut Vec<(String, String)>, status: Status) -> String {
 		None => latest.push((status.link, line.clone())),
 	}
 	line
+}
+
+/// How long the status writer is given at exit to send the last lines (each serving link's `ended`).
+const STATUS_FLUSH: Duration = Duration::from_millis(200);
+
+/// The agent's sockets attached to this process: the cluster's peer feed, and the task turning what each link sees
+/// into status lines.
+pub struct Attachment {
+	/// What the cluster dials and reports to.
+	pub feed: moq_relay::cluster::Feed,
+	forward: Option<(tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<()>)>,
+}
+
+impl Attachment {
+	/// Follow `--relays-socket` and report on `--status-socket`, when the process is given them. Validated at startup
+	/// ([`crate::args::MoqSide::validate`]): the secret is set whenever a socket is.
+	pub fn new(args: &Args) -> Option<Self> {
+		let relays = args.relays.clone()?;
+		let secret = args
+			.secret()
+			.expect("a socket flag without the secret is refused at startup");
+		let peers = follow::<Vec<moq_relay::cluster::Peer>>(relays, secret.clone());
+		let (events, forward) = match args.status.clone() {
+			Some(path) => {
+				let (events, received) = mpsc::unbounded_channel();
+				let (stop, stopped) = tokio::sync::oneshot::channel();
+				let task = tokio::spawn(forward_statuses(received, report(path, secret), stopped));
+				(Some(events), Some((stop, task)))
+			}
+			None => (None, None),
+		};
+		Some(Self {
+			feed: moq_relay::cluster::Feed {
+				peers,
+				events,
+				uplink: moq_relay::cluster::Uplink::default(),
+			},
+			forward,
+		})
+	}
+
+	/// The serving link priced lowest, for `--report`.
+	pub fn uplink(&self) -> &moq_relay::cluster::Uplink {
+		&self.feed.uplink
+	}
+
+	/// Send what the links reported last (call once the cluster is closed, so each serving link has said `ended`),
+	/// and give the writer [`STATUS_FLUSH`] to deliver it.
+	pub async fn close(self) {
+		if let Some((stop, task)) = self.forward {
+			let _ = stop.send(());
+			let _ = kio::clock::timeout(STATUS_FLUSH * 2, task).await;
+		}
+	}
+}
+
+/// Turn each link's events into status lines until stopped, then flush what is queued.
+async fn forward_statuses(
+	mut events: mpsc::UnboundedReceiver<moq_relay::cluster::LinkEvent>,
+	status: StatusSender,
+	mut stop: tokio::sync::oneshot::Receiver<()>,
+) {
+	loop {
+		tokio::select! {
+			event = events.recv() => match event {
+				Some(event) => status.send(status_of(&event)),
+				None => break,
+			},
+			_ = &mut stop => {
+				while let Ok(event) = events.try_recv() {
+					status.send(status_of(&event));
+				}
+				break;
+			}
+		}
+	}
+	status.close(STATUS_FLUSH).await;
+}
+
+/// The status line for a link's event, in the agent's schema (`MoqStatusSchema`), with the link's URL for its logs.
+/// A link that presents no token may carry its credential in its URL, so its URL is left out.
+fn status_of(event: &moq_relay::cluster::LinkEvent) -> Status {
+	use moq_relay::cluster::LinkState;
+	let mut value = match event.state {
+		LinkState::Connected => serde_json::json!({ "state": "connected" }),
+		LinkState::Refused(kind) => serde_json::json!({ "state": "refused", "kind": kind.as_str() }),
+		LinkState::GoingAway => serde_json::json!({ "state": "goaway" }),
+		LinkState::Ended => serde_json::json!({ "state": "ended" }),
+	};
+	if !event.tokenless {
+		value["url"] = serde_json::Value::String(event.peer.clone());
+	}
+	Status {
+		link: event.peer.clone(),
+		value,
+	}
 }
 
 #[cfg(all(test, unix))]
@@ -491,6 +577,51 @@ mod tests {
 		);
 
 		status.close(Duration::from_millis(200)).await;
+	}
+
+	#[test]
+	fn each_link_state_is_a_line_of_the_agents_schema() {
+		use moq_relay::cluster::{LinkEvent, LinkState, Refusal};
+		let event = |state, tokenless| LinkEvent {
+			peer: "https://moq.gra1.example/staging/org".into(),
+			tokenless,
+			state,
+		};
+		let url = "https://moq.gra1.example/staging/org";
+		for (state, expected) in [
+			(
+				LinkState::Connected,
+				serde_json::json!({ "state": "connected", "url": url }),
+			),
+			(
+				LinkState::GoingAway,
+				serde_json::json!({ "state": "goaway", "url": url }),
+			),
+			(LinkState::Ended, serde_json::json!({ "state": "ended", "url": url })),
+			(
+				LinkState::Refused(Refusal::Expired),
+				serde_json::json!({ "state": "refused", "kind": "expired", "url": url }),
+			),
+			(
+				LinkState::Refused(Refusal::Forbidden),
+				serde_json::json!({ "state": "refused", "kind": "forbidden", "url": url }),
+			),
+			(
+				LinkState::Refused(Refusal::Malformed),
+				serde_json::json!({ "state": "refused", "kind": "malformed", "url": url }),
+			),
+			(
+				LinkState::Refused(Refusal::Refused),
+				serde_json::json!({ "state": "refused", "kind": "refused", "url": url }),
+			),
+		] {
+			assert_eq!(status_of(&event(state, false)).value, expected);
+		}
+		// A path-token URL is its credential.
+		assert_eq!(
+			status_of(&event(LinkState::Connected, true)).value,
+			serde_json::json!({ "state": "connected" })
+		);
 	}
 
 	#[test]

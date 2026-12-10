@@ -584,7 +584,7 @@ impl Publish {
 	/// is one.
 	///
 	/// Call it before the importer declares its tracks, so the section rides the first catalog.
-	pub fn with_report(mut self, connection: Option<moq_tokio::connection::Monitor>) -> anyhow::Result<Self> {
+	pub fn with_report(mut self, connection: crate::report::Uplink) -> anyhow::Result<Self> {
 		let report = match &self.source {
 			Source::Stream { decoder, catalog } => match (decoder, catalog, self.broadcast.as_mut()) {
 				(_, PublishCatalog::Media(catalog), Some(broadcast)) => {
@@ -885,7 +885,7 @@ struct Publication {
 #[derive(Clone, Default)]
 struct Sections {
 	/// The connection `--report` measures, when the import reports.
-	report: Option<Option<moq_tokio::connection::Monitor>>,
+	report: Option<crate::report::Uplink>,
 	echo: Option<hang::catalog::Echo>,
 }
 
@@ -907,10 +907,7 @@ impl Sections {
 }
 
 /// A `--report` track on the current identity of `republish`.
-fn report(
-	republish: &ts::Republish,
-	connection: Option<moq_tokio::connection::Monitor>,
-) -> anyhow::Result<crate::report::Stats> {
+fn report(republish: &ts::Republish, connection: crate::report::Uplink) -> anyhow::Result<crate::report::Stats> {
 	crate::report::Stats::new(&mut republish.broadcast().clone(), republish.catalog(), connection)
 }
 

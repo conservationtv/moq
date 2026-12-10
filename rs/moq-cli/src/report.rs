@@ -64,12 +64,34 @@ fn transport(connection: Option<&Monitor>, direction: Direction) -> hang::stats:
 	transport
 }
 
+/// The connection a publisher's report samples: the `--connect` dial's, or none.
+///
+/// conservation.tv: with `--relays-socket` there is no `--connect` connection, and the uplink is whichever relay link
+/// serves at the lowest cost, which moves as links come and go ([`Self::Following`]), so it is read at each sample.
+#[derive(Clone)]
+pub enum Uplink {
+	/// The `--connect` dial's connection, or none.
+	Fixed(Option<Box<Monitor>>),
+	/// The cluster's serving link priced lowest, as it changes.
+	Following(tokio::sync::watch::Receiver<Option<Monitor>>),
+}
+
+impl Uplink {
+	/// The connection to sample now.
+	pub fn current(&self) -> Option<Monitor> {
+		match self {
+			Self::Fixed(monitor) => monitor.as_deref().cloned(),
+			Self::Following(uplink) => uplink.borrow().clone(),
+		}
+	}
+}
+
 /// Sample one MoQ connection for every catalog published by its gateway.
-pub async fn gateway(reports: moq_mux::report::Reports, monitor: Option<Monitor>) -> anyhow::Result<()> {
+pub async fn gateway(reports: moq_mux::report::Reports, uplink: Uplink) -> anyhow::Result<()> {
 	let mut interval = kio::clock::interval(INTERVAL);
 	loop {
 		interval.tick().await;
-		reports.update(transport(monitor.as_ref(), Direction::Send));
+		reports.update(transport(uplink.current().as_ref(), Direction::Send));
 	}
 }
 
@@ -92,7 +114,7 @@ impl Sections {
 /// the connection's transport, and any MPEG-TS sections.
 pub struct Stats {
 	writer: moq_mux::report::Stats<ts::stats::Report>,
-	connection: Option<Monitor>,
+	connection: Uplink,
 	sections: Sections,
 }
 
@@ -100,7 +122,7 @@ impl Stats {
 	pub fn new<E: moq_mux::catalog::hang::CatalogExt>(
 		broadcast: &mut moq_net::broadcast::Producer,
 		catalog: &moq_mux::catalog::Producer<E>,
-		connection: Option<Monitor>,
+		connection: Uplink,
 	) -> anyhow::Result<Self> {
 		Ok(Self {
 			writer: moq_mux::report::Stats::new(broadcast, catalog)?,
@@ -118,7 +140,7 @@ impl Stats {
 		loop {
 			interval.tick().await;
 			self.writer.update(
-				transport(self.connection.as_ref(), Direction::Send),
+				transport(self.connection.current().as_ref(), Direction::Send),
 				self.sections.get(),
 			);
 		}
@@ -126,7 +148,7 @@ impl Stats {
 
 	pub fn finish(&mut self) {
 		self.writer.finish(
-			transport(self.connection.as_ref(), Direction::Send),
+			transport(self.connection.current().as_ref(), Direction::Send),
 			self.sections.get(),
 		);
 	}

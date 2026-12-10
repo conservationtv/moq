@@ -474,6 +474,9 @@ fn parse_error(
 	ParseError::new(kind, moq_tokio::cli::answer(spec, root, argv, err).message())
 }
 
+/// conservation.tv: how often a link to an agent-supplied relay pings, unless `--quic-ping-interval` is set.
+const FED_PING_INTERVAL: Duration = Duration::from_millis(500);
+
 /// The MoQ attachment: a relay dial, a server listener, a LAN mesh, or any
 /// combination.
 ///
@@ -556,8 +559,23 @@ impl MoqSide {
 	/// The cluster this process publishes and subscribes on, with the driver that
 	/// must run for as long as it serves. Built once; the origin is its origin, whose
 	/// Hop ID is random per run.
-	pub fn cluster(&self) -> anyhow::Result<(moq_relay::cluster::Cluster, moq_relay::cluster::Driver)> {
-		moq_relay::cluster::Cluster::new(moq_relay::cluster::Options::new(self.cluster.clone()))
+	///
+	/// conservation.tv: `feed` is the agent's relays (`--relays-socket`), held as the cluster's peers. Its links
+	/// ping every 500 ms unless `--quic-ping-interval` says otherwise, as the relays ping their peers
+	/// (`[limits.peer.quic] ping_interval`), so a link to a relay that died is given up within a second and the
+	/// other carries the broadcast.
+	pub fn cluster(
+		&self,
+		feed: Option<moq_relay::cluster::Feed>,
+	) -> anyhow::Result<(moq_relay::cluster::Cluster, moq_relay::cluster::Driver)> {
+		let mut options = moq_relay::cluster::Options::new(self.cluster.clone());
+		if let Some(feed) = feed {
+			if self.quic.ping_interval.is_none() {
+				options.peer.quic.ping_interval = Some(FED_PING_INTERVAL.into());
+			}
+			options = options.with_feed(feed);
+		}
+		moq_relay::cluster::Cluster::new(options)
 	}
 
 	/// Whether `--cluster-lan` asked this process to mesh over the LAN.

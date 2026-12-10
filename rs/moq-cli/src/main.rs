@@ -21,7 +21,6 @@ mod report;
 mod rtmp;
 mod rtsp;
 // conservation.tv: the agent's sockets.
-#[allow(dead_code, reason = "the sockets are opened from the next commit on")]
 mod socket;
 mod srt;
 mod subscribe;
@@ -579,7 +578,7 @@ async fn run_play(moq: MoqSide, args: play::Args, net: Net) -> anyhow::Result<()
 		args.echo.is_none() || args.catalog_format(&name) != moq_mux::catalog::CatalogFormat::Msf,
 		"--echo follows the hang catalog’s echo section, which the MSF catalog does not carry"
 	);
-	let (cluster, driver) = moq.cluster()?;
+	let (cluster, driver) = moq.cluster(None)?;
 	let mut tasks: JoinSet<anyhow::Result<()>> = JoinSet::new();
 	tasks.spawn(driver.run());
 
@@ -611,7 +610,9 @@ async fn run_play(moq: MoqSide, args: play::Args, net: Net) -> anyhow::Result<()
 /// and the first endpoint to finish ends the process. A shutdown signal keeps
 /// accepted sessions serving through the configured drain window.
 async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Result<()> {
-	let (cluster, driver) = moq.cluster()?;
+	// conservation.tv: the relays the agent sends, held as the cluster's peers, each link reported back.
+	let sockets = socket::Attachment::new(&moq.sockets);
+	let (cluster, driver) = moq.cluster(sockets.as_ref().map(|sockets| sockets.feed.clone()))?;
 	let mut tasks: JoinSet<anyhow::Result<()>> = JoinSet::new();
 	tasks.spawn(boxed(|| driver.run()));
 	let mut recordings = Recordings::default();
@@ -641,12 +642,20 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 		}
 		moq::notify_ready();
 
+		// What `--report` samples: the `--connect` dial, else the relay link carrying the broadcast.
+		let uplink = match (&connection, &sockets) {
+			(None, Some(sockets)) => report::Uplink::Following(sockets.uplink().subscribe()),
+			(connection, _) => {
+				report::Uplink::Fixed(connection.as_ref().map(|connecting| Box::new(connecting.monitor())))
+			}
+		};
 		let locals = spawn_stages(
 			&moq,
 			stages,
 			&origin,
 			&bandwidth,
 			connection.as_ref(),
+			&uplink,
 			&mut tasks,
 			&mut recordings,
 		)?;
@@ -662,6 +671,10 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 
 	// Even on a setup error.
 	boxed(|| stop(detach(connection, client, &cluster), &mut tasks, local)).await;
+	// conservation.tv: every link has ended by now; the agent hears so.
+	if let Some(sockets) = sockets {
+		sockets.close().await;
+	}
 	result
 }
 
@@ -670,12 +683,17 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 /// Those run on this thread instead of the JoinSet: the platform capture stream is not Send,
 /// so their futures cannot be spawned. Synchronous so its temporaries never sit in the poll
 /// frame the pipelines run under.
+#[expect(
+	clippy::too_many_arguments,
+	reason = "conservation.tv: the report's uplink joins upstream's seven"
+)]
 fn spawn_stages(
 	moq: &MoqSide,
 	stages: Vec<Command>,
 	origin: &moq_net::origin::Producer,
 	bandwidth: &moq_net::bandwidth::Allocator,
 	connection: Option<&moq_tokio::Connecting>,
+	uplink: &report::Uplink,
 	tasks: &mut JoinSet<anyhow::Result<()>>,
 	recordings: &mut Recordings,
 ) -> anyhow::Result<Vec<Publish>> {
@@ -708,8 +726,7 @@ fn spawn_stages(
 					ingest.echo = echo.clone();
 					if report {
 						let reports = moq_mux::report::Reports::default();
-						let monitor = connection.map(moq_tokio::Connecting::monitor);
-						tasks.spawn(crate::report::gateway(reports.clone(), monitor));
+						tasks.spawn(crate::report::gateway(reports.clone(), uplink.clone()));
 						ingest.report = Some(reports);
 					}
 				}
@@ -717,7 +734,7 @@ fn spawn_stages(
 					// Before `run` declares a track, so the `stats` and `echo` sections ride the
 					// first catalog.
 					if report {
-						publish = publish.with_report(connection.map(moq_tokio::Connecting::monitor))?;
+						publish = publish.with_report(uplink.clone())?;
 					}
 					if let Some(echo) = echo {
 						publish = publish.with_echo(echo)?;
@@ -1647,7 +1664,7 @@ mod tests {
 			"ts",
 		])
 		.expect("parse");
-		let (cluster, driver) = invocation.moq.cluster().expect("create cluster");
+		let (cluster, driver) = invocation.moq.cluster(None).expect("create cluster");
 		tokio::spawn(driver.run());
 		let net = Net {
 			quic: invocation.moq.quic.clone(),
@@ -1670,7 +1687,7 @@ mod tests {
 	async fn a_listener_without_auth_stops_startup() {
 		let invocation = Invocation::try_parse_from(["moq", "--listen-tcp-bind", "127.0.0.1:0", "import", "ts"])
 			.expect("parse TCP-only invocation");
-		let (cluster, driver) = invocation.moq.cluster().expect("create cluster");
+		let (cluster, driver) = invocation.moq.cluster(None).expect("create cluster");
 		tokio::spawn(driver.run());
 		let net = Net {
 			quic: invocation.moq.quic.clone(),
@@ -1709,7 +1726,7 @@ mod tests {
 			"ts",
 		])
 		.expect("parse TCP-only invocation");
-		let (cluster, driver) = invocation.moq.cluster().expect("create cluster");
+		let (cluster, driver) = invocation.moq.cluster(None).expect("create cluster");
 		tokio::spawn(driver.run());
 		let net = Net {
 			quic: invocation.moq.quic.clone(),
@@ -1751,7 +1768,7 @@ mod tests {
 			Invocation::try_parse_from(["moq", "--cluster-api-url", "https://api.example/peers", "import", "ts"])
 				.expect("parse");
 		assert!(invocation.moq.validate().is_ok());
-		let (cluster, driver) = invocation.moq.cluster().expect("cluster");
+		let (cluster, driver) = invocation.moq.cluster(None).expect("cluster");
 		tokio::spawn(driver.run());
 		let err = cluster
 			.clone()
@@ -1789,7 +1806,7 @@ mod tests {
 		])
 		.expect("parse");
 		invocation.moq.validate().expect("validate");
-		let (cluster, driver) = invocation.moq.cluster().expect("cluster");
+		let (cluster, driver) = invocation.moq.cluster(None).expect("cluster");
 		tokio::spawn(driver.run());
 		let net = Net {
 			quic: invocation.moq.quic.clone(),
@@ -1841,5 +1858,67 @@ mod tests {
 		)
 		.expect("the root is a broadcast");
 		tasks.abort_all();
+	}
+
+	/// conservation.tv: a cluster fed the agent's relays dials them, reports each link, follows the cheapest serving
+	/// one as the uplink, and releases a link the list drops.
+	#[tokio::test]
+	async fn a_fed_cluster_dials_its_relays_and_reports_its_links() {
+		use moq_relay::cluster::{Feed, LinkState, Peer, Uplink};
+		moq_tokio::crypto::install_default();
+		let fixture = moq_relay::test_relay().await.expect("test relay");
+		let ready = fixture.relay.ready();
+		tokio::spawn(fixture.relay.run());
+		ready.wait().await.expect("relay ready");
+
+		let invocation = Invocation::try_parse_from([
+			"moq",
+			"--connect-tls-fingerprint",
+			&fixture.fingerprint,
+			"--connect-version",
+			"moq-lite-07",
+			"import",
+			"flv",
+		])
+		.expect("parse");
+		let (peers_sender, peers) = tokio::sync::watch::channel(None);
+		let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+		let feed = Feed {
+			peers,
+			events: Some(events),
+			uplink: Uplink::default(),
+		};
+		let mut uplink = feed.uplink.subscribe();
+		let (cluster, driver) = invocation.moq.cluster(Some(feed)).expect("create cluster");
+		tokio::spawn(driver.run());
+		let cluster = cluster.with_connect(invocation.moq.client.clone(), invocation.moq.quic.clone());
+		let started = cluster.clone().start().await.expect("a fed cluster is not standalone");
+		let mesh = tokio::spawn(started.run());
+
+		let url = fixture.url.to_string();
+		peers_sender.send_replace(Some(vec![
+			Peer::new(&url).with_cost(1).with_token("").with_upstream(true),
+		]));
+		let event = tokio::time::timeout(std::time::Duration::from_secs(10), received.recv())
+			.await
+			.expect("the link reports")
+			.expect("an event");
+		assert_eq!(event.state, LinkState::Connected);
+		assert!(event.tokenless, "an empty token presents none");
+		tokio::time::timeout(std::time::Duration::from_secs(5), uplink.wait_for(Option::is_some))
+			.await
+			.expect("the uplink follows the serving link")
+			.unwrap();
+
+		peers_sender.send_replace(Some(vec![]));
+		let event = tokio::time::timeout(std::time::Duration::from_secs(10), received.recv())
+			.await
+			.expect("the released link reports")
+			.expect("an event");
+		assert_eq!(event.state, LinkState::Ended);
+		assert!(uplink.borrow().is_none(), "no link serves");
+
+		cluster.close().await;
+		mesh.abort();
 	}
 }

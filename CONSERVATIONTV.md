@@ -72,3 +72,43 @@ refused, before anything connects, when:
 | `--status-socket` without `--relays-socket` | `--status-socket reports the sessions --relays-socket holds` |
 | a socket flag without a non-empty `MOQ_SOCKET_SECRET` | `MOQ_SOCKET_SECRET is required by --<flag>` |
 | `--socket-secret` typed | `the socket secret is read from MOQ_SOCKET_SECRET, never an argument` |
+
+### The relays the agent sends, held as the cluster's peers (`--relays-socket`, `--status-socket`)
+
+Every stage of the CLI already runs over upstream's `moq_relay::cluster::Cluster`. A cluster can now be fed its peer
+list by the process embedding it (`moq_relay::cluster::Feed`, `rs/moq-relay/src/cluster/feed.rs`), which reaches the
+dial set the way a `--cluster-api-url` list does: each line is the whole list, an entry is dialed with its own `cost`,
+`token` and `upstream`, a token-only change is presented in band on the live session (moq-lite-07 `AUTH`), a changed
+URL is a new dial, a removed entry is closed, `[]` closes every link, and a line that is not a valid list is skipped
+whole. An empty `token` presents none (the path-token case). Nothing is dialed before the first line: an import
+publishes with nobody to hear, an export waits for the broadcast, and after 10 s a warning is logged.
+
+A relay that stays in the list while it is down is redialed with backoff from a fresh socket, so the CLI finds it once
+it is back. The links ping every 500 ms unless `--quic-ping-interval` is set, as the relays ping their peers, so a link
+to a relay that died is given up within a second while the other carries the broadcast.
+
+Each link reports on `--status-socket`, one line per link per change, with the link's URL for the agent's logs (left out
+when the entry's token is empty, since a path-token URL is its credential):
+
+```json
+{"state":"connected","url":"https://moq.gra1…/staging/org/delivery"}
+{"state":"refused","kind":"expired","url":"…"}
+{"state":"goaway","url":"…"}
+{"state":"ended","url":"…"}
+```
+
+A refusal is reported once, and again only after a new token is refused. A token refused while the link's session
+serves on (the relay refuses it in band, or refuses the replacement dialed to present it) stands as the link's state:
+the old session serving is not reported `connected` again until a token is taken (in band, or by a replacement that
+serves), and its loss is still `ended`. A link that is down waits out a backoff between dials (up to 30 s while
+the relay keeps refusing), but a new token or cost sent for it is dialed at once. At exit each link that served sends `ended`,
+and the writer is given 200 ms to deliver it. The relay closes with `EXPIRED_AUTH_TOKEN` (0x18) → `expired`,
+`MALFORMED_AUTH_TOKEN` (0x16) → `malformed`, and `UNAUTHORIZED` (0x2) for any other refusal → `forbidden`
+(gatekeeper's `refused` included: the wire does not tell them apart); `refused` is left for an application code of 401
+or 403. Anything else (an auth server that is down, a transport error) is not a refusal.
+
+`import --report` samples the serving link priced lowest (`Feed::uplink`), since there is no `--connect` connection, so
+the report keeps its RTT, loss and send estimate.
+
+The deployed relays run upstream's image and never build a `Feed`. Path-token entries still appear in the CLI's own
+`info` logs (the dialer logs the peer's URL with its path); the Cloudflare gateway is the only one with such URLs.
