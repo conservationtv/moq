@@ -391,6 +391,12 @@ async fn run() -> anyhow::Result<()> {
 				cli.reject("devices")?;
 				return boxed(devices::run).await;
 			}
+			// conservation.tv: answered before any transport is bound, like the other local verbs.
+			#[cfg(feature = "transcode")]
+			Command::Encoder => {
+				cli.reject("encoder")?;
+				return transcode::encoder_report();
+			}
 			// Put it back: it needs the transport bound below.
 			other => stages.push(other),
 		}

@@ -240,9 +240,59 @@ impl Following {
 	}
 }
 
+/// conservation.tv: which H.264 encoder `transcode --encoder auto` would open on this machine, printed as one JSON
+/// line, and exit 0 either way: `{"encoder":<name>,"hardware":<bool>}`, or `{"encoder":null,"hardware":false,
+/// "error":…}` when none opens. moq-video opens the best it has, hardware before OpenH264, as moq-transcode does for a
+/// rung. Opened once, at a small size, and closed again. The agent parses it (`apps/agent/core/src/binaries/encoder.ts`).
+pub fn encoder_report() -> anyhow::Result<()> {
+	println!("{}", encoder_line(probe_encoder()));
+	Ok(())
+}
+
+/// What moq-video calls its software encoder.
+const SOFTWARE_ENCODER: &str = "openh264";
+
+/// The name of the encoder `Backend::Auto` opens, or why none opens.
+fn probe_encoder() -> Result<String, String> {
+	let rate = moq_video::FrameRate::new(30, 1).map_err(|err| err.to_string())?;
+	let config = moq_video::encode::Config::new(640, 360, rate);
+	moq_video::encode::Encoder::new(&config)
+		.map(|encoder| encoder.name().to_string())
+		.map_err(|err| err.to_string())
+}
+
+/// The line `moq encoder` prints for a probe's outcome.
+fn encoder_line(probe: Result<String, String>) -> serde_json::Value {
+	match probe {
+		Ok(name) => serde_json::json!({ "encoder": name, "hardware": name != SOFTWARE_ENCODER }),
+		Err(error) => serde_json::json!({ "encoder": null, "hardware": false, "error": error }),
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// The agent's schema (`EncoderReportSchema`): a name or null, `hardware` false for OpenH264, and an error only
+	/// when none opens.
+	#[test]
+	fn the_encoder_line_is_what_the_agent_parses() {
+		use serde_json::json;
+		assert_eq!(
+			encoder_line(Ok("videotoolbox".into())),
+			json!({ "encoder": "videotoolbox", "hardware": true })
+		);
+		assert_eq!(
+			encoder_line(Ok("openh264".into())),
+			json!({ "encoder": "openh264", "hardware": false })
+		);
+		let failed = encoder_line(Err("no \"encoder\"\nopened".into()));
+		assert_eq!(
+			failed,
+			json!({ "encoder": null, "hardware": false, "error": "no \"encoder\"\nopened" })
+		);
+		assert!(!failed.to_string().contains('\n'), "one line, whatever the error says");
+	}
 
 	/// A pending source catalog is a real run even before an encoder is needed. Replacing
 	/// that source must retire the old derivative and announce a fresh identity immediately.

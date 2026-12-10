@@ -680,6 +680,10 @@ pub enum Command {
 	/// List the capture devices `import capture` can name.
 	#[cfg(feature = "capture")]
 	Devices,
+	/// Print the H.264 encoder `transcode` would use on this machine, as JSON.
+	// conservation.tv: the agent asks each CLI it runs which encoder it has.
+	#[cfg(feature = "transcode")]
+	Encoder,
 }
 
 impl Command {
@@ -734,6 +738,8 @@ impl Command {
 			Self::Completion(_) => "completion",
 			#[cfg(feature = "capture")]
 			Self::Devices => "devices",
+			#[cfg(feature = "transcode")]
+			Self::Encoder => "encoder",
 		}
 	}
 

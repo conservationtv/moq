@@ -30,3 +30,17 @@ Upstream's own workflows are removed: they publish upstream's packages.
 ## Changes
 
 Every change is marked `conservation.tv:` in the code.
+
+### `moq encoder`
+
+`moq encoder` prints the H.264 encoder `transcode --encoder auto` would open on this machine, as one JSON line on
+stdout, and exits 0 whether one opens or not:
+
+```json
+{"encoder":"videotoolbox","hardware":true}
+{"encoder":"openh264","hardware":false}
+{"encoder":null,"hardware":false,"error":"…"}
+```
+
+It is a local verb: it binds no transport and refuses a typed MoQ side. The agent reports it in `status.get`
+(`apps/agent/core/src/binaries/encoder.ts`). The code is `encoder_report` in `rs/moq-cli/src/transcode.rs`.
