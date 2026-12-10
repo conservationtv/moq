@@ -1,0 +1,135 @@
+name: conservationtv
+
+# conservation.tv's build of the moq CLI: upstream's `moq` 0.22.2, the generation our relays run (moq-relay 0.22.1),
+# with transcoding and the OpenH264 software encoder built in and conservation.tv's changes on top (see
+# CONSERVATIONTV.md). The agent runs it for every MoQ job it has: publishing an exposure, transcoding it, and an OBS
+# output's inputs and previews.
+#
+# Every push to the `conservationtv` branch is built and checked. A tag `vX.Y.Z-ctv.N`, the moq-cli crate's version,
+# builds it for every platform an agent runs on and publishes a GitHub release: a tarball per platform (a zip on
+# Windows) with `moq` (`moq.exe`) at its top level, and their SHA-256 sums for the agent's manifest
+# (conservationtv/conservationtv, apps/agent/core/src/binaries/moq.ts).
+on:
+  push:
+    branches: [conservationtv]
+    tags: ['v*-ctv.*']
+  pull_request:
+    branches: [conservationtv]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: conservationtv-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    if: github.ref_type != 'tag' && github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+      # libclang for any binding still generated at build time by bindgen; NASM for aws-lc-rs and OpenH264.
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libclang-dev nasm
+      # The toolchain is rust-toolchain.toml's, which rustup installs on first use.
+      - name: Format
+        run: cargo fmt -p moq-cli -p moq-mux -p moq-rtmp -p moq-rtsp -p moq-relay --check
+      - name: Lint
+        run: >-
+          cargo clippy --release --locked -p moq-cli --no-default-features
+          --features transcode,openh264,vaapi,v4l2 -- -D warnings
+      - name: Test
+        run: >-
+          cargo test --release --locked -p moq-cli -p moq-mux -p moq-rtmp -p moq-rtsp -p moq-relay
+          --features moq-cli/transcode,moq-cli/openh264
+
+  # A tag builds and releases; a manual run only builds, to try every platform before tagging.
+  build:
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            archive: tar.gz
+            features: 'transcode,openh264,vaapi,v4l2'
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+            archive: tar.gz
+            features: 'transcode,openh264,vaapi,v4l2'
+          - { target: aarch64-apple-darwin, os: macos-15, archive: tar.gz, features: 'transcode,openh264' }
+          - { target: x86_64-pc-windows-msvc, os: windows-2022, archive: zip, features: 'transcode,openh264' }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check the tag is the crate's version
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' rs/moq-cli/Cargo.toml | head -1)
+          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "The tag ${GITHUB_REF_NAME} is not v${version}, the moq-cli crate's version." >&2
+            exit 1
+          fi
+      - name: Install build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libclang-dev nasm
+      # aws-lc-rs and openh264 assemble their x86_64 code with NASM on Windows.
+      - name: Install NASM
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install nasm -y --no-progress
+          "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Build
+        shell: bash
+        run: |
+          rustup target add ${{ matrix.target }}
+          cargo build --release --locked -p moq-cli --no-default-features --features ${{ matrix.features }} \
+            --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p dist
+          cd target/${{ matrix.target }}/release
+          name=moq-${{ matrix.target }}
+          if [ "${{ matrix.archive }}" = zip ]; then
+            7z a "../../../dist/${name}.zip" moq.exe
+          else
+            tar -czf "../../../dist/${name}.tar.gz" moq
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: moq-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum moq-* > SHA256SUMS
+          {
+            echo "moq ${GITHUB_REF_NAME#v}, for conservationtv/conservationtv apps/agent/core/src/binaries/moq.ts:"
+            echo
+            echo '```'
+            cat SHA256SUMS
+            echo '```'
+          } > notes.md
+          gh release create "$GITHUB_REF_NAME" moq-* SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes-file notes.md
