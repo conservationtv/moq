@@ -190,3 +190,28 @@ On-demand sizes (pulled only while someone reads them) were tried first and not 
 before it is pulled, and a track name re-created after it stops would restart at group 0. Every size is pulled for as
 long as the main one. The naming is `moq_rtsp::Tracks` / `moq_rtsp::VideoName` in `rs/moq-rtsp/src/client.rs`; the
 pairing is `rs/moq-cli/src/ladder.rs`.
+
+### `export rtmp --delay-from capture`: cameras in step
+
+`--delay` counts from each frame's arrival upstream, on a clock acquired from the frames as they reach the export,
+so two cameras with different latencies go out that far apart. `--delay-from capture` counts it from each frame's
+capture instead, where the broadcast advertises its clock (`sync.clock`): a frame is due `--delay` after the wall-clock
+time its catalog gives it, read against this host's wall clock. Two pushes with one delay then go out in step,
+however late each camera's frames reach us; `--delay` is glass to OBS and must exceed the slowest camera's real
+latency, past which frames are dropped as late (and the track resumes at its next keyframe, as before).
+
+```
+moq --relays-socket P --status-socket P --broadcast cam.hang \
+  export rtmp --connect rtmp://127.0.0.1/live/input --delay 800ms --delay-from capture
+```
+
+- In `rs/moq-mux/src/jitter.rs`, a `Wall` (where decode time zero falls on the host's wall clock) anchors the
+  engine's clock when set (`Buffer::set_wall`). A clock acquires at once on it rather than waiting a delay for the
+  freshest frame; every steering step (2 s) re-pins onto it instead of measuring a rate, which follows NTP's
+  corrections a step at a time. Releases stay in decode order across a re-pin.
+- `flv::Export::with_delay_from` (`moq_mux::container::DelayFrom`) reads `sync.clock` from each catalog and places the
+  wall, less the tag clock's `shift`. A broadcast without a clock falls back to arrival with a warning, and a clock
+  that appears later is taken up. A codec that reorders runs `dts_reserve` later than capture plus the delay;
+  cameras send no B-frames.
+- `moq_rtmp::Push::delay_from` carries it; only the push (`--connect`) path. `--delay-from capture` with `--listen`,
+  or with `--delay 0`, is refused at startup. `arrival` is the default and upstream's behaviour.

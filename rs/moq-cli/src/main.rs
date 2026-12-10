@@ -1014,7 +1014,15 @@ fn spawn_export(
 				} else if let Some(url) = rtmp.endpoint.connect {
 					// conservation.tv: the size drawn, from the agent's socket.
 					let selection = rtmp.rendition_selection_socket.zip(secret);
-					tasks.spawn(rtmp::connect_export(origin.consume(), url, name, delay, selection));
+					let delay_from = rtmp.delay_from.into();
+					tasks.spawn(rtmp::connect_export(
+						origin.consume(),
+						url,
+						name,
+						delay,
+						selection,
+						delay_from,
+					));
 				}
 			}
 			ExportSink::Srt(srt) => {

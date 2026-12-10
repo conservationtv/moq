@@ -108,6 +108,9 @@ pub struct Push<'a> {
 	/// conservation.tv: the size the picture is drawn at, followed while pushing: the video
 	/// rendition that suits it is sent. `None` (or a `None` value) sends the best.
 	pub video_target: Option<tokio::sync::watch::Receiver<Option<VideoTarget>>>,
+	/// conservation.tv: what the delay counts from: each frame's arrival (the default), or its
+	/// capture where the broadcast advertises its clock.
+	pub delay_from: moq_mux::container::DelayFrom,
 }
 
 impl<'a> Push<'a> {
@@ -118,6 +121,7 @@ impl<'a> Push<'a> {
 			source,
 			delay: crate::DEFAULT_DELAY,
 			video_target: None,
+			delay_from: moq_mux::container::DelayFrom::Arrival,
 		}
 	}
 }
@@ -340,6 +344,7 @@ impl<S: Stream> Client<S> {
 			source,
 			delay,
 			mut video_target,
+			delay_from,
 		} = push;
 		let path = source.broadcast().info().path.clone();
 		let request = self
@@ -362,7 +367,8 @@ impl<S: Stream> Client<S> {
 			.await
 			.map_err(|e| crate::Error::Session(format!("init FLV export: {e}")))?;
 		let mut export = FlvExport::new(source, catalog)
-			.with_delay(moq_mux::container::Delay::default().with_min(delay).with_max(delay));
+			.with_delay(moq_mux::container::Delay::default().with_min(delay).with_max(delay))
+			.with_delay_from(delay_from);
 		// conservation.tv: the size drawn as it is now, then as it changes.
 		if let Some(target) = &mut video_target {
 			let current = *target.borrow_and_update();

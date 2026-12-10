@@ -53,6 +53,18 @@ pub struct ExportArgs {
 	)]
 	pub rendition_selection_socket: Option<std::path::PathBuf>,
 
+	/// conservation.tv: count --delay from each frame's arrival, or from its capture where the
+	/// broadcast advertises its clock (`sync.clock`), so pushes of different cameras with one
+	/// delay go out in step. A broadcast without a clock falls back to arrival, with a warning.
+	/// `--connect` only, and capture needs a delay.
+	#[usage(
+		long = "delay-from",
+		value_enum,
+		default = "arrival",
+		help_heading = "conservation.tv"
+	)]
+	pub delay_from: DelayFromArg,
+
 	/// The released spelling of `--delay`.
 	#[usage(long = "max-age", hide = true)]
 	max_age: Option<moq_tokio::cli::Duration>,
@@ -60,6 +72,22 @@ pub struct ExportArgs {
 	/// The released spelling of `--delay`, before `--max-age`.
 	#[usage(long = "latency-max", hide = true)]
 	latency_max: Option<moq_tokio::cli::Duration>,
+}
+
+/// conservation.tv: `Usage` adapter for [`moq_mux::container::DelayFrom`].
+#[derive(usage_rs::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DelayFromArg {
+	Arrival,
+	Capture,
+}
+
+impl From<DelayFromArg> for moq_mux::container::DelayFrom {
+	fn from(value: DelayFromArg) -> Self {
+		match value {
+			DelayFromArg::Arrival => Self::Arrival,
+			DelayFromArg::Capture => Self::Capture,
+		}
+	}
 }
 
 impl ExportArgs {
@@ -189,13 +217,15 @@ async fn follow_selection(
 
 /// Push a broadcast from the Origin to a remote RTMP server (export).
 ///
-/// conservation.tv: `selection` is the agent's rendition selection socket and the secret it is sent.
+/// conservation.tv: `selection` is the agent's rendition selection socket and the secret it is sent;
+/// `delay_from` is what the delay counts from.
 pub async fn connect_export(
 	origin: moq_net::origin::Consumer,
 	url: Url,
 	name: String,
 	delay: Duration,
 	selection: Option<(std::path::PathBuf, crate::socket::Secret)>,
+	delay_from: moq_mux::container::DelayFrom,
 ) -> anyhow::Result<()> {
 	let name = moq_net::Path::new(&name)?;
 	let (connect, key) = parse_url(&url)?;
@@ -221,6 +251,7 @@ pub async fn connect_export(
 	let mut push = Push::new(&key, source);
 	push.delay = delay;
 	push.video_target = video_target;
+	push.delay_from = delay_from;
 	Ok(client.publish(push).await?)
 }
 

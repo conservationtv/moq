@@ -38,6 +38,17 @@ pub mod raw;
 pub mod ts;
 
 pub use consumer::{Consumer, DELAY_MAX, Delay, Playout};
+
+/// conservation.tv: what an export's release delay is counted from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DelayFrom {
+	/// Each frame's arrival, on a clock acquired from the frames as they reach us (upstream's).
+	#[default]
+	Arrival,
+	/// Each frame's capture, where the broadcast advertises its clock (`sync.clock`): every
+	/// broadcast exported with the same delay goes out in step, however late each reached us.
+	Capture,
+}
 pub use group::GroupConsumer;
 pub(crate) use input::Input;
 pub use join::Join;

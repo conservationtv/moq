@@ -384,6 +384,19 @@ impl Invocation {
 					crate::socket::SECRET_VAR
 				);
 			}
+			// conservation.tv: counting from capture is a push's, and needs a delay to count.
+			if let ExportSink::Rtmp(rtmp) = &export.sink
+				&& rtmp.delay_from == crate::rtmp::DelayFromArg::Capture
+			{
+				anyhow::ensure!(
+					rtmp.endpoint.listen.is_none(),
+					"--delay-from capture counts a push's delay: use --connect, not --listen"
+				);
+				anyhow::ensure!(
+					!std::time::Duration::from(rtmp.delay).is_zero(),
+					"--delay-from capture needs a --delay to count from capture; --delay 0 releases every frame on arrival"
+				);
+			}
 			export.select.validate()?;
 			if let Some(sink) = export.sink.report() {
 				anyhow::ensure!(
@@ -3556,6 +3569,72 @@ mod tests {
 			Some(std::path::Path::new("/tmp/ctv-x/q.sock"))
 		);
 		let err = export(&["--listen", "127.0.0.1:1935"])
+			.validate()
+			.unwrap_err()
+			.to_string();
+		assert!(err.contains("use --connect, not --listen"), "{err}");
+	}
+
+	/// conservation.tv: `export rtmp --delay-from capture` counts a push's delay, so it needs
+	/// `--connect` and a delay; arrival is the default.
+	#[test]
+	fn the_delay_counts_from_capture_only_on_a_push_with_a_delay() {
+		if !test_env::Env::without(&[
+			"MOQ_SOCKET_SECRET",
+			"MOQ_CONNECT",
+			"MOQ_RELAYS_SOCKET",
+			"MOQ_STATUS_SOCKET",
+			"MOQ_RENDITION_SELECTION_SOCKET",
+		])
+		.isolate()
+		{
+			return;
+		}
+		let export = |args: &[&str]| {
+			let mut argv = vec![
+				"moq",
+				"--connect",
+				"https://relay/",
+				"export",
+				"--broadcast",
+				"b",
+				"rtmp",
+			];
+			argv.extend_from_slice(args);
+			Invocation::try_parse_from(argv).expect("parse")
+		};
+		let from = |cli: &Invocation| match cli.stages.first() {
+			Some(Command::Export(Export {
+				sink: ExportSink::Rtmp(rtmp),
+				..
+			})) => rtmp.delay_from,
+			_ => panic!("parsed as something other than an RTMP export"),
+		};
+		let plain = export(&["--connect", "rtmp://127.0.0.1/live/key"]);
+		assert_eq!(from(&plain), crate::rtmp::DelayFromArg::Arrival);
+		let capture = export(&[
+			"--connect",
+			"rtmp://127.0.0.1/live/key",
+			"--delay",
+			"800ms",
+			"--delay-from",
+			"capture",
+		]);
+		assert_eq!(from(&capture), crate::rtmp::DelayFromArg::Capture);
+		capture.validate().expect("a push counts its delay from capture");
+		let err = export(&[
+			"--connect",
+			"rtmp://127.0.0.1/live/key",
+			"--delay",
+			"0",
+			"--delay-from",
+			"capture",
+		])
+		.validate()
+		.unwrap_err()
+		.to_string();
+		assert!(err.contains("--delay-from capture needs a --delay"), "{err}");
+		let err = export(&["--listen", "127.0.0.1:1935", "--delay-from", "capture"])
 			.validate()
 			.unwrap_err()
 			.to_string();

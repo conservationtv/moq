@@ -237,6 +237,50 @@ async fn export_emits_sequence_headers_and_frames() {
 	assert_eq!(audio_frames, 2, "expected two audio frames");
 }
 
+/// conservation.tv: export the synthetic FLV with its delay counted `from`, on a host whose wall
+/// clock reads `wall` (`None`: its own) when the catalog is made.
+async fn export_counted_from(from: crate::container::DelayFrom, wall: Option<kio::clock::Wall>) -> Vec<u8> {
+	if let Some(wall) = wall {
+		crate::clock::fake_host_wall(wall);
+	}
+	let mut producer = moq_net::broadcast::Info::new().produce();
+	let consumer = producer.consume();
+	let mut catalog = crate::catalog::Producer::new(&mut producer, crate::catalog::Config::default()).unwrap();
+	let mut importer = Import::new(producer, catalog.reserve());
+	importer.decode(&bytes::BytesMut::from(synth_flv().as_slice())).unwrap();
+	let importer = importer.finish().unwrap();
+	catalog.finish().unwrap();
+	let exporter = open_export(crate::source::announced(&consumer).await)
+		.await
+		.with_delay(
+			crate::container::Delay::default()
+				.with_min(RECORDING_MAX_DELAY)
+				.with_max(RECORDING_MAX_DELAY),
+		)
+		.with_delay_from(from)
+		.with_replay();
+	drain_export(exporter, importer).await
+}
+
+/// conservation.tv: counted from capture, a broadcast with a clock goes out whole, and one without
+/// (its host's wall clock was never set) goes out exactly as counted from arrival.
+#[tokio::test(start_paused = true)]
+async fn the_delay_counted_from_capture_falls_back_to_arrival_without_a_clock() {
+	use crate::container::DelayFrom;
+	let clocked = export_counted_from(DelayFrom::Capture, None).await;
+	let arrived = export_counted_from(DelayFrom::Arrival, None).await;
+	assert_eq!(
+		parse_tags(&clocked).len(),
+		parse_tags(&arrived).len(),
+		"every tag goes out"
+	);
+
+	let unset = kio::clock::Wall::from_unix_secs(1_500_000_000);
+	let unclocked = export_counted_from(DelayFrom::Capture, Some(unset)).await;
+	let arrived = export_counted_from(DelayFrom::Arrival, Some(unset)).await;
+	assert_eq!(unclocked, arrived, "without a clock, capture is arrival");
+}
+
 /// A real VP9 key frame (profile 0, 320x240) from the VP9 parser's test vector.
 const VP9_KEYFRAME: &[u8] = &[0x82, 0x49, 0x83, 0x42, 0x20, 0x13, 0xf0, 0x0e, 0xf0, 0x00];
 

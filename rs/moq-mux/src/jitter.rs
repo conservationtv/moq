@@ -110,6 +110,8 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 		let mut engine = Engine::new(self.active.delay);
 		engine.replay = self.active.replay;
 		engine.max_bytes = self.active.max_bytes;
+		// conservation.tv: a replacement is due a delay after capture too.
+		engine.wall = self.active.wall;
 		engine.expect(expect);
 		self.handoff = Some(Box::new(Handoff::Pending(Pending {
 			keys: keys.into_iter().collect(),
@@ -420,6 +422,58 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 	}
 }
 
+impl<K: Ord + Clone, T> Buffer<K, T> {
+	/// conservation.tv: count the delay from each frame's capture, where `wall` places decode time
+	/// zero on the host's wall clock, or from its arrival without one. Applies to the active
+	/// publisher and to one being acquired.
+	pub fn set_wall(&mut self, wall: Option<Wall>) {
+		self.active.set_wall(wall);
+		if let Some(Handoff::Pending(pending)) = self.handoff.as_deref_mut() {
+			pending.engine.set_wall(wall);
+		}
+	}
+}
+
+/// conservation.tv: where decode time zero falls on the host's wall clock, from the source's own
+/// clock (a catalog's `sync.clock`), so that each frame is due a delay after it was captured
+/// rather than after it reached us.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Wall {
+	zero_unix_nanos: i128,
+}
+
+impl Wall {
+	/// Decode time zero at `zero`.
+	pub(crate) fn at_zero(zero: kio::clock::Wall) -> Self {
+		Self {
+			zero_unix_nanos: zero.saturating_duration_since(kio::clock::Wall::UNIX_EPOCH).as_nanos() as i128,
+		}
+	}
+
+	/// This, with decode time zero moved `by` earlier.
+	pub(crate) fn earlier(self, by: Duration) -> Self {
+		Self {
+			zero_unix_nanos: self.zero_unix_nanos - by.as_nanos() as i128,
+		}
+	}
+
+	/// When a frame decoding at `decode` was captured, on our clock: read against the host's wall
+	/// clock now, so each read follows the corrections NTP has made since the last.
+	fn at(self, decode: Decode) -> Instant {
+		let now = kio::clock::now();
+		let wall = kio::clock::wall()
+			.saturating_duration_since(kio::clock::Wall::UNIX_EPOCH)
+			.as_nanos() as i128;
+		let since = self.zero_unix_nanos + decode.as_nanos() - wall;
+		// Saturating: a capture clock decades off ours is wrong, not a reason to panic.
+		let span = Duration::from_nanos(u64::try_from(since.unsigned_abs()).unwrap_or(u64::MAX));
+		match since >= 0 {
+			true => now.saturating_add(span),
+			false => now.saturating_sub(span),
+		}
+	}
+}
+
 /// An authored decode instant in signed nanoseconds, including times before PTS zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Decode(i128);
@@ -629,6 +683,9 @@ pub(crate) struct Engine<K, T> {
 	margin: Option<f64>,
 	/// The [`MARGIN`] under way: when its first frame was read, and the least time to spare so far.
 	spare: Option<(Instant, f64)>,
+	/// conservation.tv: where the source's capture clock sits on ours, when the delay counts
+	/// from capture ([`Buffer::set_wall`]).
+	wall: Option<Wall>,
 }
 
 /// How often the clock is steered, in our time: long enough that the floor covers a
@@ -881,6 +938,22 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			out_of_tolerance: 0,
 			margin: None,
 			spare: None,
+			wall: None,
+		}
+	}
+
+	/// conservation.tv: count the delay from capture on `wall`, or from arrival without one. A
+	/// clock already running is re-pinned onto it at once; one leaving it keeps its anchor and is
+	/// steered from there.
+	pub fn set_wall(&mut self, wall: Option<Wall>) {
+		if self.wall == wall {
+			return;
+		}
+		self.wall = wall;
+		self.steer = Steer::default();
+		if let (Some(wall), Some(clock)) = (wall, self.clock.as_mut()) {
+			clock.anchor = wall.at(clock.base);
+			clock.drift = 0.0;
 		}
 	}
 
@@ -1049,7 +1122,9 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		acquire.frames.push((key, arrival));
 		// A live fill must read every track's available frames before choosing the clock.
 		// Otherwise the first track crossing a group boundary anchors on a partial backlog.
-		if self.replay || self.delay.is_zero() {
+		// conservation.tv: on the source's capture clock the anchor is known already, and waiting
+		// for the freshest frame would only hold the first frames past their capture plus the delay.
+		if self.replay || self.delay.is_zero() || self.wall.is_some() {
 			self.acquired();
 		}
 	}
@@ -1071,12 +1146,18 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		};
 		let mut clock = Clock {
 			generation: acquire.generation,
-			anchor: match acquiring {
-				true => fresh.read.saturating_add(self.unheard_lag(&acquire, key)),
-				false => fresh.arrived,
+			// conservation.tv: on the source's capture clock, the freshest frame is due a delay
+			// after it was captured, however late it reached us.
+			anchor: match (self.wall, acquiring) {
+				(Some(wall), _) => wall.at(fresh.decode),
+				(None, true) => fresh.read.saturating_add(self.unheard_lag(&acquire, key)),
+				(None, false) => fresh.arrived,
 			},
 			base: fresh.decode,
-			drift: self.clock.map_or(0.0, |clock| clock.drift),
+			drift: match self.wall {
+				Some(_) => 0.0,
+				None => self.clock.map_or(0.0, |clock| clock.drift),
+			},
 		};
 		// Never ahead of a deadline already given out.
 		let kept = acquire
@@ -1229,6 +1310,25 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		let (Some(clock), Some(deadline)) = (self.clock, deadline) else {
 			return Ok(());
 		};
+		// conservation.tv: on the source's capture clock there is no rate to measure: it is the
+		// reference. Each step re-pins onto it, which follows NTP's corrections to the host's wall
+		// clock a step at a time; between steps the anchor holds.
+		if let Some(wall) = self.wall {
+			let floor = self.steer.floor.get_or_insert_with(|| Floor {
+				tracks: BTreeMap::new(),
+				began: arrival.read,
+			});
+			if arrival.read.saturating_duration_since(floor.began) >= STEER {
+				self.steer.floor = None;
+				self.clock = Some(Clock {
+					anchor: wall.at(arrival.decode),
+					base: arrival.decode,
+					drift: 0.0,
+					..clock
+				});
+			}
+			return Ok(());
+		}
 		let delay = self.delay.as_secs_f64();
 		let now = arrival.decode.as_nanos() as f64 / 1e9;
 		let elapsed = now - clock.base.as_nanos() as f64 / 1e9;
@@ -3962,5 +4062,125 @@ mod tests {
 		let cost = 1_000 + std::mem::size_of::<Arrival<&str>>();
 		assert!(peak < 10_000 + cost, "the dense track holds its byte budget: {peak}");
 		assert!(honest >= 9_000, "the honest track still read in real time: {honest}");
+	}
+
+	/// conservation.tv: a frame of one track every 40 ms, its decode time in ms as its item.
+	fn captured(arrived: Instant, decode: u64) -> Arrival<u64> {
+		Arrival {
+			arrived,
+			read: arrived,
+			deadline_floor: None,
+			decode: ms(decode).try_into().unwrap(),
+			restart: 0,
+			sync: true,
+			leading: false,
+			bytes: 0,
+			item: decode,
+		}
+	}
+
+	/// conservation.tv: feed each buffer the frames captured every 40 ms from now, each reaching it
+	/// its skew later, for `span` ms, stepping 5 ms at a time and calling `step` at each step's
+	/// time in ms; give back when each buffer let each frame go, as (decode, ms after the start).
+	async fn run_captured(
+		buffers: &mut [(Buffer<u16, u64>, u64)],
+		span: u64,
+		mut step: impl FnMut(u64),
+	) -> Vec<Vec<(u64, u64)>> {
+		let start = kio::clock::now();
+		let waiter = kio::Waiter::noop();
+		let mut out = vec![Vec::new(); buffers.len()];
+		for t in (0..=span).step_by(5) {
+			step(t);
+			for ((buffer, skew), out) in buffers.iter_mut().zip(&mut out) {
+				if t >= *skew && (t - *skew) % 40 == 0 {
+					let decode = t - *skew;
+					buffer.push(1, captured(kio::clock::now(), decode)).unwrap();
+				}
+				while let Poll::Ready(ready) = buffer.poll_next(&waiter) {
+					out.push((ready.item, (kio::clock::now() - start).as_millis() as u64));
+				}
+			}
+			kio::clock::sleep(Duration::from_millis(5)).await;
+		}
+		out
+	}
+
+	/// conservation.tv: counted from capture, two sources whose frames reach us 120 ms apart go
+	/// out together; counted from arrival, 120 ms apart.
+	#[kio::test]
+	async fn counted_from_capture_skewed_sources_go_out_together() {
+		let delay = Duration::from_millis(500);
+		let wall = Wall::at_zero(kio::clock::wall());
+		let mut buffers = [(0, true), (120, true), (0, false), (120, false)].map(|(skew, capture)| {
+			let mut buffer = Buffer::new(delay);
+			buffer.set_wall(capture.then_some(wall));
+			(buffer, skew)
+		});
+		let out = run_captured(&mut buffers, 3_000, |_| {}).await;
+		let lag = |out: &Vec<(u64, u64)>| -> Vec<(u64, u64)> {
+			out.iter().map(|&(decode, at)| (decode, at - decode)).collect()
+		};
+		let (on_time, behind) = (lag(&out[0]), lag(&out[1]));
+		assert!(
+			!on_time.is_empty() && on_time.iter().all(|&(_, lag)| lag == 500),
+			"{on_time:?}"
+		);
+		assert_eq!(
+			behind, on_time,
+			"the skewed source goes out at its capture plus the delay"
+		);
+		let (on_time, behind) = (lag(&out[2]), lag(&out[3]));
+		assert!(on_time.iter().all(|&(_, lag)| lag == 500), "{on_time:?}");
+		assert!(behind.iter().all(|&(_, lag)| lag == 620), "{behind:?}");
+	}
+
+	/// conservation.tv: counted from capture, a frame reaching us after its capture plus the delay
+	/// is late, however the frames before it arrived.
+	#[kio::test]
+	async fn counted_from_capture_a_frame_after_the_delay_is_late() {
+		let delay = Duration::from_millis(500);
+		let mut buffer = Buffer::new(delay);
+		buffer.set_wall(Some(Wall::at_zero(kio::clock::wall())));
+		let mut buffers = [(buffer, 0)];
+		let out = run_captured(&mut buffers, 1_000, |_| {}).await;
+		assert!(!out[0].is_empty());
+		let [(mut buffer, _)] = buffers;
+		// Captured 1080 and 1120 ms in, read 1005 ms in: on time. Captured 1160 ms in, read 1705 ms
+		// in: 45 ms past its capture plus the delay.
+		let now = kio::clock::now();
+		assert_eq!(buffer.push(1, captured(now, 1_080)).unwrap(), Push::Queued);
+		assert_eq!(buffer.push(1, captured(now, 1_120)).unwrap(), Push::Queued);
+		let dropped = buffer.dropped();
+		assert_eq!(
+			buffer
+				.push(1, captured(now.saturating_add(Duration::from_millis(700)), 1_160))
+				.unwrap(),
+			Push::Late
+		);
+		assert_eq!(buffer.dropped(), dropped + 1);
+	}
+
+	/// conservation.tv: a step in the host's wall clock moves deadlines by at most the step, at
+	/// the next re-pin, and nothing goes out of order.
+	#[kio::test]
+	async fn counted_from_capture_a_wall_step_never_reorders() {
+		let delay = Duration::from_millis(500);
+		let mut buffer = Buffer::new(delay);
+		buffer.set_wall(Some(Wall::at_zero(kio::clock::wall())));
+		let mut buffers = [(buffer, 0)];
+		let out = run_captured(&mut buffers, 6_000, |t| {
+			if t == 1_000 {
+				kio::clock::sim::step_wall(kio::clock::wall() + Duration::from_millis(50));
+			}
+		})
+		.await;
+		let out = &out[0];
+		assert!(out.windows(2).all(|pair| pair[0].0 < pair[1].0), "in decode order");
+		assert!(out.windows(2).all(|pair| pair[0].1 <= pair[1].1), "never back in time");
+		let lags: Vec<u64> = out.iter().map(|&(decode, at)| at - decode).collect();
+		assert!(lags.iter().all(|lag| (450..=500).contains(lag)), "{lags:?}");
+		assert_eq!(lags.first(), Some(&500));
+		assert_eq!(lags.last(), Some(&450), "re-pinned onto the corrected wall");
 	}
 }

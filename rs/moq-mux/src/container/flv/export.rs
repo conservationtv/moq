@@ -178,6 +178,11 @@ pub struct Export<S: Stream> {
 	abandoned: Option<String>,
 	/// conservation.tv: a switch was refused for the codec, which is logged only once.
 	unswitchable: bool,
+	/// conservation.tv: what the delay counts from ([`Self::with_delay_from`]).
+	delay_from: crate::container::DelayFrom,
+	/// conservation.tv: counting from capture fell back to arrival for want of a clock, which is
+	/// logged once each time it happens.
+	unclocked: bool,
 }
 
 /// conservation.tv: the size a single-track stream's picture is drawn at, in pixels.
@@ -443,6 +448,8 @@ impl<S: Stream> Export<S> {
 			switching: None,
 			abandoned: None,
 			unswitchable: false,
+			delay_from: crate::container::DelayFrom::Arrival,
+			unclocked: false,
 		}
 	}
 
@@ -458,6 +465,51 @@ impl<S: Stream> Export<S> {
 		self.delay = delay;
 		self.jitter = crate::jitter::Buffer::new(delay.min.unwrap_or_default());
 		self
+	}
+
+	/// conservation.tv: count the delay from each frame's capture rather than its arrival.
+	///
+	/// With [`DelayFrom::Capture`](crate::container::DelayFrom::Capture), a frame is due the delay
+	/// after the wall-clock time its broadcast's `sync.clock` gives it, read against this host's
+	/// wall clock, so exports of different broadcasts with one delay go out in step: the delay is
+	/// glass to output, and must exceed the slowest source's real latency, past which frames are
+	/// dropped as late. A broadcast that advertises no clock falls back to arrival, with a warning;
+	/// a clock that appears later is taken up. A codec that reorders decodes its tags
+	/// `dts_reserve` before their presentation, so such a stream goes out that much later than
+	/// capture plus the delay. Cameras send no B-frames, where it is exact.
+	pub fn with_delay_from(mut self, from: crate::container::DelayFrom) -> Self {
+		self.delay_from = from;
+		self
+	}
+
+	/// conservation.tv: put the jitter buffer on the broadcast's capture clock, as the listed
+	/// catalog and the tag shift now place it, when the delay counts from capture.
+	fn place_wall(&mut self) {
+		if self.delay_from != crate::container::DelayFrom::Capture {
+			return;
+		}
+		let zero = self
+			.listed
+			.sync
+			.clock
+			.and_then(|clock| clock.wall_clock(moq_net::Timestamp::from_millis(0).ok()?).ok());
+		match zero {
+			Some(zero) => {
+				if std::mem::take(&mut self.unclocked) {
+					tracing::info!("the broadcast advertises its clock; --delay-from capture counts from capture");
+				}
+				// The tag clock runs `shift` ahead of the media's, so its zero is that much earlier.
+				let shift = std::time::Duration::from_millis(u64::from(self.shift));
+				self.jitter
+					.set_wall(Some(crate::jitter::Wall::at_zero(zero).earlier(shift)));
+			}
+			None => {
+				if !std::mem::replace(&mut self.unclocked, true) {
+					tracing::warn!("the broadcast advertises no clock; --delay-from capture falls back to arrival");
+				}
+				self.jitter.set_wall(None);
+			}
+		}
 	}
 
 	/// Mux every rendition as an enhanced-RTMP multitrack track (one FLV stream
@@ -642,6 +694,8 @@ impl<S: Stream> Export<S> {
 		track.pending = Some((arrival, bill));
 		let from = std::mem::replace(&mut track.name, name);
 		tracing::info!(%from, to = %track.name, taken, "switched rendition for the size drawn");
+		// A deeper shift moves the tag clock's zero.
+		self.place_wall();
 		Ok(true)
 	}
 
@@ -990,6 +1044,7 @@ impl<S: Stream> Export<S> {
 		// was: a finish ends it cleanly, and a drop is the error the export reports.
 		// Only binding adds tracks, so the clock waits on the bound set as of this update.
 		self.expect_tracks();
+		self.place_wall();
 		Ok(())
 	}
 
@@ -1197,6 +1252,7 @@ impl<S: Stream> Export<S> {
 			.filter_map(|track| track.config.as_ref()?.reorder)
 			.max()
 			.map_or(0, u32::from);
+		self.place_wall();
 
 		Ok(out.freeze())
 	}
