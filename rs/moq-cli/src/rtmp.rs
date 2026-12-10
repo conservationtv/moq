@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::Context;
-use moq_rtmp::{Client, Connect, Export, Import, Pull, Push, Request, Server};
+use moq_rtmp::{Client, Connect, Export, Import, Pull, Push, Request, Server, VideoTarget};
 use url::Url;
 
 use crate::moq::{ImportTarget, notify_ready};
@@ -41,6 +41,17 @@ pub struct ExportArgs {
 	/// its next keyframe; zero releases available frames without deadline drops.
 	#[usage(long, default = "500ms")]
 	pub delay: moq_tokio::cli::Duration,
+
+	/// conservation.tv: follow the size the picture is drawn at, which the agent sends on this socket
+	/// (`{"width":W,"height":H}`, or `null` for the best), and send the video rendition that suits it.
+	/// Needs MOQ_SOCKET_SECRET; `--connect` only.
+	#[usage(
+		long = "rendition-selection-socket",
+		env = "MOQ_RENDITION_SELECTION_SOCKET",
+		value_name = "PATH",
+		help_heading = "conservation.tv"
+	)]
+	pub rendition_selection_socket: Option<std::path::PathBuf>,
 
 	/// The released spelling of `--delay`.
 	#[usage(long = "max-age", hide = true)]
@@ -147,12 +158,44 @@ pub async fn connect_import(target: ImportTarget, url: Url) -> anyhow::Result<()
 	Ok(client.pull(pull).await?)
 }
 
+/// conservation.tv: how long the export waits for the agent's first size drawn before dialing, so the first
+/// picture sent is already the one that suits it (the agent's `drawn-sizes.ts` relies on it).
+const FIRST_SIZE_WAIT: Duration = Duration::from_secs(1);
+
+/// conservation.tv: the size drawn, read from the agent's rendition selection socket at `path`, waiting a moment
+/// for the first: a line is a size or `null`, and no line yet is `null` too.
+async fn follow_selection(
+	path: std::path::PathBuf,
+	secret: crate::socket::Secret,
+) -> tokio::sync::watch::Receiver<Option<VideoTarget>> {
+	let mut lines = crate::socket::follow::<Option<VideoTarget>>(path, secret);
+	if kio::clock::timeout(FIRST_SIZE_WAIT, lines.wait_for(Option::is_some))
+		.await
+		.is_err()
+	{
+		tracing::info!("no size drawn yet; sending the best rendition until one comes");
+	}
+	let (sizes, receiver) = tokio::sync::watch::channel(lines.borrow_and_update().flatten());
+	tokio::spawn(async move {
+		while lines.changed().await.is_ok() {
+			let size = lines.borrow_and_update().flatten();
+			if sizes.send(size).is_err() {
+				break;
+			}
+		}
+	});
+	receiver
+}
+
 /// Push a broadcast from the Origin to a remote RTMP server (export).
+///
+/// conservation.tv: `selection` is the agent's rendition selection socket and the secret it is sent.
 pub async fn connect_export(
 	origin: moq_net::origin::Consumer,
 	url: Url,
 	name: String,
 	delay: Duration,
+	selection: Option<(std::path::PathBuf, crate::socket::Secret)>,
 ) -> anyhow::Result<()> {
 	let name = moq_net::Path::new(&name)?;
 	let (connect, key) = parse_url(&url)?;
@@ -170,9 +213,14 @@ pub async fn connect_export(
 	tracing::info!(url = %connect.url, %name, "RTMP client pushing");
 	notify_ready();
 
+	let video_target = match selection {
+		Some((path, secret)) => Some(follow_selection(path, secret).await),
+		None => None,
+	};
 	let client = Client::connect(connect).await?;
 	let mut push = Push::new(&key, source);
 	push.delay = delay;
+	push.video_target = video_target;
 	Ok(client.publish(push).await?)
 }
 

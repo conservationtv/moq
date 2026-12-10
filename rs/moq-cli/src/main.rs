@@ -747,7 +747,7 @@ fn spawn_stages(
 					claim("stdout", &mut stdout, &name)?;
 				}
 				let monitor = connection.map(moq_tokio::Connecting::monitor);
-				spawn_export(origin, export, name, monitor, tasks, recordings)?;
+				spawn_export(origin, export, name, monitor, moq.sockets.secret(), tasks, recordings)?;
 			}
 			other => unreachable!("`{}` is not a stage", other.name()),
 		}
@@ -961,6 +961,7 @@ fn spawn_export(
 	export: Export,
 	name: String,
 	connection: Option<moq_tokio::connection::Monitor>,
+	secret: Option<socket::Secret>,
 	tasks: &mut JoinSet<anyhow::Result<()>>,
 	recordings: &mut Recordings,
 ) -> anyhow::Result<()> {
@@ -1006,7 +1007,9 @@ fn spawn_export(
 					let name = require_broadcast(name, "export rtmp --listen")?;
 					tasks.spawn(rtmp::listen_export(origin.consume(), addr, name, delay));
 				} else if let Some(url) = rtmp.endpoint.connect {
-					tasks.spawn(rtmp::connect_export(origin.consume(), url, name, delay));
+					// conservation.tv: the size drawn, from the agent's socket.
+					let selection = rtmp.rendition_selection_socket.zip(secret);
+					tasks.spawn(rtmp::connect_export(origin.consume(), url, name, delay, selection));
 				}
 			}
 			ExportSink::Srt(srt) => {
@@ -1852,6 +1855,7 @@ mod tests {
 			&origin,
 			export,
 			String::new(),
+			None,
 			None,
 			&mut tasks,
 			&mut Recordings::default(),

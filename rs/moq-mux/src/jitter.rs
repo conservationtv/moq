@@ -228,6 +228,23 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 		self.writing(key).forget(key);
 	}
 
+	/// conservation.tv: the frame `key` queued last, if it holds one.
+	pub fn last<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&T>
+	where
+		K: Borrow<Q>,
+	{
+		self.reading(key).last(key)
+	}
+
+	/// conservation.tv: take back the frames `key` queued, newest first, while `from` says so: see
+	/// [`Engine::truncate`].
+	pub fn truncate<Q: Ord + ?Sized>(&mut self, key: &Q, from: impl FnMut(&T) -> bool) -> usize
+	where
+		K: Borrow<Q>,
+	{
+		self.writing(key).truncate(key, from)
+	}
+
 	/// Preview only the new publisher, leaving the old publisher free to feed and play.
 	pub fn poll_pending(&mut self, waiter: &kio::Waiter) -> Poll<Ready<K, T>> {
 		match self.handoff.as_deref_mut() {
@@ -1599,6 +1616,41 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		self.expect.remove(key);
 		self.leads.remove(key);
 		self.steer.tracks.remove(key);
+	}
+
+	/// conservation.tv: the frame `key` queued last, if it holds one.
+	pub fn last<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&T>
+	where
+		K: Borrow<Q>,
+	{
+		let (_, _, _, item, ..) = self.tracks.get(key)?.queue.back()?;
+		Some(item)
+	}
+
+	/// conservation.tv: take back the frames `key` queued, newest first, while `from` says so, for
+	/// the caller to queue others decoding from there in their place: a rendition switch, whose
+	/// first frame decodes at or before the last frames the old rendition queued. What goes is
+	/// counted neither dropped nor trimmed, since other frames stand for it, and the track carries
+	/// on from the first frame taken back. Frames already released, or held for a clock still being
+	/// acquired, are not taken back. Returns how many went.
+	pub fn truncate<Q: Ord + ?Sized>(&mut self, key: &Q, mut from: impl FnMut(&T) -> bool) -> usize
+	where
+		K: Borrow<Q>,
+	{
+		let Some(track) = self.tracks.get_mut(key) else {
+			return 0;
+		};
+		let mut taken = 0;
+		while let Some((_, decode, _, item, cost, _)) = track.queue.back() {
+			if !from(item) {
+				break;
+			}
+			track.bytes -= *cost;
+			track.decode = *decode;
+			track.queue.pop_back();
+			taken += 1;
+		}
+		taken
 	}
 
 	/// When the frame that goes out next is due, if one is queued.

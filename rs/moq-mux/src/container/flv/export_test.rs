@@ -2331,3 +2331,210 @@ async fn a_gated_backlog_is_judged_on_when_each_frame_landed() {
 		assert!(tag.windows(7).any(|part| part == b"backlog"));
 	}
 }
+
+/// conservation.tv: a [`Moving`](crate::container::test_util::Moving) broadcast listing two sizes
+/// of one picture: `main` on track `a` at 1280x720, and `small` on track `b` at 640x360,
+/// described by another SPS.
+fn two_sizes() -> crate::container::test_util::Moving {
+	use crate::container::test_util::{Moving, SPS};
+	let mut moving = Moving::new();
+	let mut main = Moving::config("a", None, SPS);
+	main.coded_width = Some(1280);
+	main.coded_height = Some(720);
+	let mut small = Moving::config("b", None, Moving::MAIN_SPS);
+	small.coded_width = Some(640);
+	small.coded_height = Some(360);
+	let mut catalog = moving.catalog.modify(None).unwrap();
+	catalog.video.renditions.insert(Moving::RENDITION.to_string(), main);
+	catalog.video.renditions.insert("small".to_string(), small);
+	drop(catalog);
+	moving
+}
+
+/// conservation.tv: whether each video sequence header in `out` announces the small rendition.
+fn announced_small(out: &[u8]) -> Vec<bool> {
+	use crate::container::test_util::Moving;
+	parse_tags(out)
+		.iter()
+		.filter(|tag| tag.tag_type == 9 && tag.body[1] == 0)
+		.map(|tag| tag.body.windows(4).any(|w| w == &Moving::MAIN_SPS[..4]))
+		.collect()
+}
+
+const SMALL: super::VideoTarget = super::VideoTarget {
+	width: 640,
+	height: 360,
+};
+
+/// conservation.tv: the size drawn picks the smallest rendition covering it within 2%, else the
+/// largest; without a target, the best as upstream ranks them.
+#[test]
+fn the_size_drawn_picks_the_smallest_rendition_that_covers_it() {
+	use hang::catalog::{Catalog, Container, H264, VideoConfig};
+	let mut catalog = Catalog::default();
+	for (name, size) in [
+		("1080", Some((1920, 1080))),
+		("720", Some((1280, 720))),
+		("360", Some((640, 360))),
+		("unsized", None),
+	] {
+		let mut config = VideoConfig::new(H264 {
+			profile: 0x42,
+			constraints: 0xc0,
+			level: 0x1f,
+			in_band: false,
+		});
+		config.container = Container::Legacy;
+		if let Some((width, height)) = size {
+			config.coded_width = Some(width);
+			config.coded_height = Some(height);
+		}
+		catalog.video.renditions.insert(name.to_string(), config);
+	}
+	let skip = std::collections::HashSet::new();
+	let choose = |width, height, skip: &std::collections::HashSet<String>| {
+		super::export::choose_unfixed(&catalog, Some(super::VideoTarget { width, height }), skip)
+	};
+	assert_eq!(choose(640, 360, &skip).as_deref(), Some("360"));
+	assert_eq!(choose(652, 367, &skip).as_deref(), Some("360"), "within 2%");
+	assert_eq!(choose(660, 372, &skip).as_deref(), Some("720"), "more than 2% over");
+	assert_eq!(choose(1, 1, &skip).as_deref(), Some("360"));
+	assert_eq!(
+		choose(3840, 2160, &skip).as_deref(),
+		Some("1080"),
+		"none large enough: the largest"
+	);
+	let best = catalog.video.ranked().next().map(|(name, _)| name.clone());
+	assert_eq!(super::export::choose_unfixed(&catalog, None, &skip), best);
+	let skip = std::collections::HashSet::from(["360".to_string()]);
+	assert_eq!(
+		choose(640, 360, &skip).as_deref(),
+		Some("720"),
+		"one given up on is passed over"
+	);
+}
+
+/// conservation.tv: a size drawn set before the header binds the rendition that suits it.
+#[tokio::test(start_paused = true)]
+async fn a_size_drawn_before_the_header_binds_its_rendition() {
+	use crate::container::test_util::{marked_frame, marks};
+	let mut moving = two_sizes();
+	let mut exporter = Export::new(moving.source().await, moving.catalog_stream().await);
+	exporter.set_video_target(Some(SMALL)).unwrap();
+	let mut out = Vec::new();
+	for i in 0..60 {
+		moving.a.write(marked_frame(i, 0xa1)).unwrap();
+		moving.b.write(marked_frame(i, 0xb1)).unwrap();
+		assert!(drain_until_idle(&mut exporter, &mut out).await.is_none());
+	}
+	assert_eq!(marks(&out), vec![0xb1; 60]);
+	assert_eq!(announced_small(&out), [true]);
+}
+
+/// conservation.tv: a size drawn after the header switches the rendition at its next keyframe,
+/// and back when it is cleared: no frame between them is missing or sent twice, each switch
+/// sends one sequence header, and timestamps never go back.
+#[tokio::test(start_paused = true)]
+async fn the_size_drawn_switches_the_rendition_and_back() {
+	use crate::container::test_util::{marked_frame, marks};
+	let mut moving = two_sizes();
+	let mut exporter = Export::new(moving.source().await, moving.catalog_stream().await);
+	let mut out = Vec::new();
+	for i in 0..150 {
+		match i {
+			45 => exporter.set_video_target(Some(SMALL)).unwrap(),
+			100 => exporter.set_video_target(None).unwrap(),
+			_ => {}
+		}
+		moving.a.write(marked_frame(i, 0xa1)).unwrap();
+		moving.b.write(marked_frame(i, 0xb1)).unwrap();
+		assert!(drain_until_idle(&mut exporter, &mut out).await.is_none());
+	}
+	let expected: Vec<u8> = [vec![0xa1; 60], vec![0xb1; 60], vec![0xa1; 30]].concat();
+	assert_eq!(marks(&out), expected);
+	assert_eq!(announced_small(&out), [false, true, false]);
+	let timestamps: Vec<u32> = parse_tags(&out).iter().map(|tag| tag.timestamp).collect();
+	assert!(timestamps.is_sorted(), "{timestamps:?}");
+}
+
+/// conservation.tv: a switch whose rendition shows no keyframe within 10 s is given up, the
+/// current rendition carrying on, and not tried again until the size drawn changes.
+#[tokio::test(start_paused = true)]
+async fn a_switch_without_a_keyframe_is_given_up_until_the_size_changes() {
+	use crate::container::test_util::{marked_frame, marks};
+	let mut moving = two_sizes();
+	let mut exporter = Export::new(moving.source().await, moving.catalog_stream().await);
+	let mut out = Vec::new();
+	for i in 0..480 {
+		match i {
+			15 => exporter.set_video_target(Some(SMALL)).unwrap(),
+			420 => exporter
+				.set_video_target(Some(super::VideoTarget {
+					width: 630,
+					height: 354,
+				}))
+				.unwrap(),
+			_ => {}
+		}
+		moving.a.write(marked_frame(i, 0xa1)).unwrap();
+		// The small rendition says nothing until long after the switch to it was given up.
+		if i >= 360 {
+			moving.b.write(marked_frame(i, 0xb1)).unwrap();
+		}
+		assert!(drain_until_idle(&mut exporter, &mut out).await.is_none());
+	}
+	let expected: Vec<u8> = [vec![0xa1; 450], vec![0xb1; 30]].concat();
+	assert_eq!(marks(&out), expected);
+	assert_eq!(announced_small(&out), [false, true]);
+}
+
+/// conservation.tv: multitrack sends every rendition, whatever the size drawn.
+#[tokio::test(start_paused = true)]
+async fn multitrack_ignores_the_size_drawn() {
+	let mut sent = Vec::new();
+	for target in [None, Some(SMALL)] {
+		let (broadcast, _, keepalive) = build_multitrack_broadcast();
+		let mut exporter = open_export(crate::source::announced(&broadcast).await)
+			.await
+			.with_multitrack(true);
+		exporter.set_video_target(target).unwrap();
+		sent.push(drain_to_end(exporter, keepalive).await);
+	}
+	assert!(!sent[0].is_empty());
+	assert_eq!(sent[0], sent[1]);
+}
+
+/// conservation.tv: under a delay, a switch to a rendition that runs behind the current one (a
+/// rung made from it) lands on its keyframe at once, taking back the current rendition's frames
+/// from there on that are still held: none is sent twice, and timestamps never go back.
+#[tokio::test(start_paused = true)]
+async fn a_switch_to_a_rendition_behind_takes_back_what_it_replaces() {
+	use crate::container::test_util::{marked_frame, marks};
+	let mut moving = two_sizes();
+	let delay = Duration::from_millis(500);
+	let mut exporter = Export::new(moving.source().await, moving.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_min(delay).with_max(delay));
+	let mut out = Vec::new();
+	const BEHIND: u64 = 5;
+	for i in 0..150 {
+		if i == 45 {
+			exporter.set_video_target(Some(SMALL)).unwrap();
+		}
+		moving.a.write(marked_frame(i, 0xa1)).unwrap();
+		if i >= BEHIND {
+			moving.b.write(marked_frame(i - BEHIND, 0xb1)).unwrap();
+		}
+		// Paced as the frames are, so what is held under the delay is still held at the switch.
+		tokio::time::advance(Duration::from_micros(1_000_000 / 30)).await;
+		while let Ok(chunk) = kio::clock::timeout(Duration::from_millis(1), exporter.next()).await {
+			out.extend_from_slice(&chunk.unwrap().unwrap());
+		}
+	}
+	let sent = marks(&out);
+	let switched = sent.iter().position(|mark| *mark == 0xb1).expect("switched");
+	assert_eq!(switched, 60, "on the small rendition's first keyframe after the target");
+	assert!(sent[switched..].iter().all(|mark| *mark == 0xb1), "{sent:?}");
+	assert_eq!(announced_small(&out), [false, true]);
+	let timestamps: Vec<u32> = parse_tags(&out).iter().map(|tag| tag.timestamp).collect();
+	assert!(timestamps.is_sorted(), "{timestamps:?}");
+}

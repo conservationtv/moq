@@ -134,3 +134,35 @@ The `--connect` path is upstream's, unchanged.
 ```
 moq --relays-socket P --status-socket P --connect-version moq-lite-07 --broadcast live.hang transcode --rung 360:600000
 ```
+
+### `export rtmp --rendition-selection-socket`: the size an OBS input is drawn at
+
+Replaces the 0.14 fork's `--control`. The agent sends the size a show draws an input at on
+`--rendition-selection-socket` (`MOQ_RENDITION_SELECTION_SOCKET`), one line per change: `{"width":W,"height":H}`, or
+`null` for the best rendition. It needs `MOQ_SOCKET_SECRET` and `--connect` (a listener serves many plays; the socket
+names one size), and is refused at startup otherwise. The export waits up to 1 s for the first line before dialing
+RTMP, so the first picture is already the right one; no line yet is `null`.
+
+The single-track FLV export (`rs/moq-mux/src/container/flv/export.rs`, `Export::set_video_target`) picks, among the
+renditions FLV carries, the smallest whose coded width and height are each at least 98% of the size drawn, else the
+largest; without a size, upstream's best. Before the stream header it binds that rendition in place of the best.
+After it, it switches, H.264 to H.264 only:
+
+- The rendition switched to is read from its live edge while the current one keeps going out. The switch lands on
+  its first keyframe after the last frame already sent, once the current rendition has read up to that keyframe.
+- Frames of the current rendition queued from that keyframe on are taken back from the jitter buffer
+  (`jitter::Buffer::truncate`), and the keyframe goes out in their place under a new sequence-header tag. Nothing
+  between them is missing or sent twice, and timestamps never go back.
+- A rendition behind the current one (a `transcode` rung, made from it) therefore lands at once, as long as it is
+  less than `--delay` behind. One further behind lands at its next keyframe after what went out.
+- A switch whose rendition shows no keyframe within 10 s, ends, or fails is given up, and the current rendition
+  carries on. It is not tried again until the size changes. A newer size replaces an open switch.
+- Multitrack sends every rendition and ignores the size.
+
+`moq_rtmp::Push::video_target` carries the size as a `watch::Receiver`, and `moq_rtmp::VideoTarget` re-exports the
+type.
+
+```
+MOQ_SOCKET_SECRET=… moq --relays-socket P --status-socket P --broadcast live.hang/transcode.hang \
+  export rtmp --connect rtmp://127.0.0.1/live/input --delay 800ms --rendition-selection-socket P
+```

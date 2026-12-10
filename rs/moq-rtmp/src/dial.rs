@@ -31,7 +31,7 @@ use bytes::Bytes;
 use kodecs_rtmp::handshake::{Handshake, HandshakeProcessResult, PeerType};
 use kodecs_rtmp::sessions::{ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishMode};
 use kodecs_rtmp::time::RtmpTimestamp;
-use moq_mux::container::flv::{Export as FlvExport, Import as FlvImport};
+use moq_mux::container::flv::{Export as FlvExport, Import as FlvImport, VideoTarget};
 use moq_net::origin;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -105,6 +105,9 @@ pub struct Push<'a> {
 	/// The FLV release delay and stalled-group budget. Defaults to 500 ms; zero releases
 	/// available frames immediately without deadline drops.
 	pub delay: Duration,
+	/// conservation.tv: the size the picture is drawn at, followed while pushing: the video
+	/// rendition that suits it is sent. `None` (or a `None` value) sends the best.
+	pub video_target: Option<tokio::sync::watch::Receiver<Option<VideoTarget>>>,
 }
 
 impl<'a> Push<'a> {
@@ -114,6 +117,7 @@ impl<'a> Push<'a> {
 			stream_key,
 			source,
 			delay: crate::DEFAULT_DELAY,
+			video_target: None,
 		}
 	}
 }
@@ -335,6 +339,7 @@ impl<S: Stream> Client<S> {
 			stream_key,
 			source,
 			delay,
+			mut video_target,
 		} = push;
 		let path = source.broadcast().info().path.clone();
 		let request = self
@@ -358,6 +363,13 @@ impl<S: Stream> Client<S> {
 			.map_err(|e| crate::Error::Session(format!("init FLV export: {e}")))?;
 		let mut export = FlvExport::new(source, catalog)
 			.with_delay(moq_mux::container::Delay::default().with_min(delay).with_max(delay));
+		// conservation.tv: the size drawn as it is now, then as it changes.
+		if let Some(target) = &mut video_target {
+			let current = *target.borrow_and_update();
+			export
+				.set_video_target(current)
+				.map_err(|e| crate::Error::Session(format!("FLV video target: {e}")))?;
+		}
 		let mut tags = flv::TagReader::new();
 		let mut buffer = [0u8; READ_BUFFER];
 
@@ -390,6 +402,18 @@ impl<S: Stream> Client<S> {
 						break;
 					}
 				},
+				// conservation.tv: the size drawn changed; a closed channel is not followed further.
+				changed = async { video_target.as_mut()?.changed().await.ok() }, if video_target.is_some() => {
+					match changed {
+						Some(()) => {
+							let current = *video_target.as_mut().expect("followed").borrow_and_update();
+							export
+								.set_video_target(current)
+								.map_err(|e| crate::Error::Session(format!("FLV video target: {e}")))?;
+						}
+						None => video_target = None,
+					}
+				}
 				// Server input (acks, pings): feed the session so it stays healthy.
 				res = self.stream.read(&mut buffer) => {
 					let n = res?;

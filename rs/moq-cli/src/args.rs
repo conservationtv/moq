@@ -370,6 +370,20 @@ impl Invocation {
 			let Command::Export(export) = command else {
 				continue;
 			};
+			// conservation.tv: the rendition selection socket names the size one play is drawn at.
+			if let ExportSink::Rtmp(rtmp) = &export.sink
+				&& rtmp.rendition_selection_socket.is_some()
+			{
+				anyhow::ensure!(
+					rtmp.endpoint.listen.is_none(),
+					"--rendition-selection-socket names the size one push is drawn at: use --connect, not --listen"
+				);
+				anyhow::ensure!(
+					self.moq.sockets.secret().is_some(),
+					"{} is required by --rendition-selection-socket",
+					crate::socket::SECRET_VAR
+				);
+			}
 			export.select.validate()?;
 			if let Some(sink) = export.sink.report() {
 				anyhow::ensure!(
@@ -3500,6 +3514,85 @@ mod tests {
 		let err = sockets(&[]).unwrap().moq.validate().unwrap_err().to_string();
 		assert!(
 			err.contains("MOQ_SOCKET_SECRET is required by --relays-socket"),
+			"{err}"
+		);
+	}
+
+	/// conservation.tv: `export rtmp --rendition-selection-socket` follows one push's size, so it needs `--connect`,
+	/// and the secret; it is read from the environment too.
+	#[test]
+	fn the_rendition_selection_socket_needs_a_push_and_the_secret() {
+		if !test_env::Env::without(&["MOQ_CONNECT", "MOQ_RELAYS_SOCKET", "MOQ_STATUS_SOCKET"])
+			.set("MOQ_SOCKET_SECRET", "s3cret")
+			.set("MOQ_RENDITION_SELECTION_SOCKET", "/tmp/ctv-x/q.sock")
+			.isolate()
+		{
+			return;
+		}
+		let export = |endpoint: &[&str]| {
+			let mut argv = vec![
+				"moq",
+				"--connect",
+				"https://relay/",
+				"export",
+				"--broadcast",
+				"b",
+				"rtmp",
+			];
+			argv.extend_from_slice(endpoint);
+			Invocation::try_parse_from(argv).expect("parse")
+		};
+		let pushing = export(&["--connect", "rtmp://127.0.0.1/live/key"]);
+		pushing.validate().expect("a push follows the size drawn");
+		let Some(Command::Export(Export {
+			sink: ExportSink::Rtmp(rtmp),
+			..
+		})) = pushing.stages.first()
+		else {
+			panic!("parsed as something other than an RTMP export");
+		};
+		assert_eq!(
+			rtmp.rendition_selection_socket.as_deref(),
+			Some(std::path::Path::new("/tmp/ctv-x/q.sock"))
+		);
+		let err = export(&["--listen", "127.0.0.1:1935"])
+			.validate()
+			.unwrap_err()
+			.to_string();
+		assert!(err.contains("use --connect, not --listen"), "{err}");
+	}
+
+	/// conservation.tv: without the secret, the rendition selection socket cannot be opened.
+	#[test]
+	fn the_rendition_selection_socket_needs_the_secret() {
+		if !test_env::Env::without(&[
+			"MOQ_SOCKET_SECRET",
+			"MOQ_CONNECT",
+			"MOQ_RELAYS_SOCKET",
+			"MOQ_STATUS_SOCKET",
+			"MOQ_RENDITION_SELECTION_SOCKET",
+		])
+		.isolate()
+		{
+			return;
+		}
+		let cli = Invocation::try_parse_from([
+			"moq",
+			"--connect",
+			"https://relay/",
+			"export",
+			"--broadcast",
+			"b",
+			"rtmp",
+			"--connect",
+			"rtmp://127.0.0.1/live/key",
+			"--rendition-selection-socket",
+			"/tmp/ctv-x/q.sock",
+		])
+		.expect("parse");
+		let err = cli.validate().unwrap_err().to_string();
+		assert!(
+			err.contains("MOQ_SOCKET_SECRET is required by --rendition-selection-socket"),
 			"{err}"
 		);
 	}

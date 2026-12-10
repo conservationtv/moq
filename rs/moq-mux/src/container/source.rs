@@ -439,6 +439,21 @@ impl ExportSource {
 		self.resuming(&previous.resume())
 	}
 
+	/// conservation.tv: carry on from `previous`, the rendition a switch for the size drawn leaves,
+	/// once this one, already read up to the keyframe it lands on, takes over: its counters run on
+	/// from `previous`'s, with no restart, since both renditions are on the broadcast's one clock.
+	pub(crate) fn switched_from(&mut self, previous: &ExportSource) {
+		self.skips = previous.skips;
+		self.markers = previous.markers;
+		self.cuts = previous.cuts;
+		self.latest = self.latest.max(previous.latest);
+	}
+
+	/// conservation.tv: the latest presentation time read, once a frame was.
+	pub(crate) fn latest(&self) -> Option<Duration> {
+		self.latest
+	}
+
 	/// Where this source stopped reading, for a later source of the same rendition.
 	pub(crate) fn resume(&self) -> Resume {
 		Resume {

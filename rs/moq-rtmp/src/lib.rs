@@ -73,4 +73,6 @@ const DEFAULT_DELAY: Duration = Duration::from_millis(500);
 
 pub use dial::{Client, Connect, Pull, Push};
 pub use error::{Error, Result};
+/// conservation.tv: the size a pushed picture is drawn at ([`Push::video_target`]).
+pub use moq_mux::container::flv::VideoTarget;
 pub use server::{Conn, Export, Import, Play, Publish, Request, Server, Stream, Tls, configure_socket};

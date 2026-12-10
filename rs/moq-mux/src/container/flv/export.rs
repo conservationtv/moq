@@ -168,6 +168,39 @@ pub struct Export<S: Stream> {
 	/// Milliseconds added to every tag's timestamps, so the decode times a declared reorder
 	/// depth puts before a group's earliest presentation still fit FLV's unsigned clock.
 	shift: u32,
+	/// conservation.tv: the size a single-track stream's picture is drawn at, which picks its video
+	/// rendition ([`Self::set_video_target`]).
+	target: Option<VideoTarget>,
+	/// conservation.tv: a switch to the rendition that suits [`Self::target`], under way.
+	switching: Option<Switch>,
+	/// conservation.tv: a rendition a switch to was given up on, not tried again until the target
+	/// changes.
+	abandoned: Option<String>,
+	/// conservation.tv: a switch was refused for the codec, which is logged only once.
+	unswitchable: bool,
+}
+
+/// conservation.tv: the size a single-track stream's picture is drawn at, in pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct VideoTarget {
+	/// The drawn width.
+	pub width: u32,
+	/// The drawn height.
+	pub height: u32,
+}
+
+/// conservation.tv: how long a switch may wait for a keyframe of the rendition it moves to.
+const SWITCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// conservation.tv: a switch of the single video track to another rendition, which the old one
+/// carries on feeding until the new one lands on a keyframe.
+struct Switch {
+	name: String,
+	config: hang::catalog::VideoConfig,
+	source: ExportSource,
+	since: kio::clock::Instant,
+	/// The keyframe it lands on, once read, waiting for the old rendition to reach it.
+	key: Option<(crate::jitter::Arrival<Frame>, Bill)>,
 }
 
 /// A frame waiting to go out as a tag.
@@ -218,6 +251,8 @@ struct FlvTrack {
 	last_dts: Option<u32>,
 	/// The config record the last sequence-header tag announced.
 	announced: Option<Bytes>,
+	/// conservation.tv: the tag timestamp and presentation time of the last frame released.
+	released: Option<(u32, u32)>,
 }
 
 /// Whether a track still reads its source.
@@ -404,6 +439,10 @@ impl<S: Stream> Export<S> {
 			listed: Catalog::default(),
 			replaced: Default::default(),
 			shift: 0,
+			target: None,
+			switching: None,
+			abandoned: None,
+			unswitchable: false,
 		}
 	}
 
@@ -431,6 +470,188 @@ impl<S: Stream> Export<S> {
 	pub fn with_multitrack(mut self, multitrack: bool) -> Self {
 		self.multitrack = multitrack;
 		self
+	}
+
+	/// conservation.tv: send the video rendition that suits `target`, the size the picture is drawn
+	/// at (`None`: the best, as without one), now and as it changes.
+	///
+	/// Before the stream header the suiting rendition is bound in place of the best. After it, the
+	/// export switches to it at its first keyframe the old rendition reaches, the old one going out
+	/// until then, under a new sequence-header tag; only H.264 to H.264. A single-track stream only:
+	/// multitrack sends every rendition, and ignores a target.
+	pub fn set_video_target(&mut self, target: Option<VideoTarget>) -> crate::Result<()> {
+		if self.multitrack || self.target == target {
+			return Ok(());
+		}
+		self.target = target;
+		self.abandoned = None;
+		if !self.header_emitted {
+			let listed = self.listed.clone();
+			self.bind_video(&listed)?;
+			self.expect_tracks();
+			return Ok(());
+		}
+		self.retarget()
+	}
+
+	/// conservation.tv: open (or close) a switch to the rendition that suits the target, once the
+	/// header fixed the single video track's codec.
+	fn retarget(&mut self) -> crate::Result<()> {
+		let Some(track) = self.video.first() else {
+			return Ok(());
+		};
+		if self.multitrack || track.finished() {
+			return Ok(());
+		}
+		let Some(chosen) = choose_video(&self.listed, self.target, Some(track.flavor), &self.replaced) else {
+			return Ok(());
+		};
+		if chosen == track.name {
+			if let Some(switch) = self.switching.take() {
+				tracing::info!(rendition = %switch.name, "rendition switch no longer wanted");
+			}
+			return Ok(());
+		}
+		if self.switching.as_ref().is_some_and(|switch| switch.name == chosen)
+			|| self.abandoned.as_deref() == Some(chosen.as_str())
+		{
+			return Ok(());
+		}
+		if track.flavor != Flavor::Avc {
+			if !std::mem::replace(&mut self.unswitchable, true) {
+				tracing::warn!(rendition = %track.name, "only H.264 switches rendition for the size drawn; keeping it");
+			}
+			return Ok(());
+		}
+		let Some(config) = self.listed.video.renditions.get(&chosen).cloned() else {
+			return Ok(());
+		};
+		let Some(source) = ExportSource::for_video(&self.source, &chosen, &config, self.delay)? else {
+			return Ok(());
+		};
+		tracing::info!(from = %track.name, to = %chosen, target = ?self.target, "switching rendition for the size drawn");
+		self.switching = Some(Switch {
+			name: chosen,
+			config,
+			source: source.live(),
+			since: kio::clock::now(),
+			key: None,
+		});
+		Ok(())
+	}
+
+	/// conservation.tv: read the rendition a switch moves to up to its first keyframe after what
+	/// went out, and move the video track onto it once the old rendition reaches that keyframe (or
+	/// ends): the old rendition's frames queued from there on are taken back, and the keyframe
+	/// queued in their place. Returns whether the track moved, whose new source is yet to be read.
+	fn advance_switch(&mut self, waiter: &kio::Waiter) -> crate::Result<bool> {
+		let (Some(switch), Some(track)) = (self.switching.as_mut(), self.video.first()) else {
+			return Ok(false);
+		};
+		let gave_up = |reason: &str, switch: &Switch| {
+			tracing::warn!(rendition = %switch.name, reason, "rendition switch given up; the current one carries on");
+		};
+		if kio::clock::now().saturating_duration_since(switch.since) > SWITCH_TIMEOUT {
+			gave_up("no keyframe in time", switch);
+			self.abandoned = self.switching.take().map(|switch| switch.name);
+			return Ok(false);
+		}
+		while switch.key.is_none() {
+			let (frame, arrived) = match switch.source.poll_event(waiter) {
+				Poll::Ready(Ok(Some(Event::Frame { frame, arrived }))) => (frame, arrived),
+				Poll::Ready(Ok(Some(_))) => continue,
+				Poll::Ready(Ok(None)) => {
+					gave_up("it ended", switch);
+					self.abandoned = self.switching.take().map(|switch| switch.name);
+					return Ok(false);
+				}
+				Poll::Ready(Err(err)) => {
+					gave_up(&err.to_string(), switch);
+					self.abandoned = self.switching.take().map(|switch| switch.name);
+					return Ok(false);
+				}
+				Poll::Pending => return Ok(false),
+			};
+			// A keyframe at or behind what already went out cannot follow it: the next one.
+			let presentation = frame_timestamp_ms(&frame, self.shift)?;
+			if !frame.keyframe
+				|| !switch.source.header_ready()
+				|| track.released.is_some_and(|(_, released)| presentation <= released)
+			{
+				continue;
+			}
+			let arrival = crate::jitter::Arrival {
+				arrived,
+				read: kio::clock::now(),
+				deadline_floor: None,
+				decode: frame.timestamp.try_into()?,
+				restart: 0,
+				sync: true,
+				leading: false,
+				bytes: frame.payload.len(),
+				item: frame,
+			};
+			switch.key = Some((arrival, switch.source.bill()));
+		}
+		let Some((arrival, _)) = &switch.key else {
+			return Ok(false);
+		};
+		let at = std::time::Duration::try_from(arrival.item.timestamp)?;
+		let presentation = frame_timestamp_ms(&arrival.item, self.shift)?;
+		// The old rendition goes out until it reaches the keyframe, so nothing between them is missing.
+		if !track.finished() && track.source.latest().is_none_or(|latest| latest < at) {
+			return Ok(false);
+		}
+		// What went out meanwhile may have passed it: the next keyframe, then.
+		if track.released.is_some_and(|(_, released)| presentation <= released) {
+			switch.key = None;
+			return self.advance_switch(waiter);
+		}
+
+		let Some(Switch {
+			name,
+			config,
+			mut source,
+			key: Some((mut arrival, bill)),
+			..
+		}) = self.switching.take()
+		else {
+			unreachable!("checked above");
+		};
+		let key = (0u8, 0usize);
+		let track = &mut self.video[0];
+		track.release(key, None, self.shift, true, &mut self.jitter)?;
+		let taken = self.jitter.truncate(&key, |tag: &Tag| tag.presentation >= presentation);
+		source.switched_from(&track.source);
+		arrival.restart = source.markers();
+		if track.flavor.has_composition_time() {
+			self.shift = self.shift.max(config.reorder.map_or(0, u32::from));
+		}
+		track.last_dts = self
+			.jitter
+			.last(&key)
+			.map(|tag| tag.timestamp)
+			.or(track.released.map(|(timestamp, _)| timestamp));
+		track.fallback_description = fallback_description(&config);
+		track.dts_reserve = dts_reserve(&config);
+		track.config = Some(config);
+		track.declared = None;
+		track.source = source;
+		track.read = Read::Live;
+		track.empty = kio::clock::now();
+		track.pending = Some((arrival, bill));
+		let from = std::mem::replace(&mut track.name, name);
+		tracing::info!(%from, to = %track.name, taken, "switched rendition for the size drawn");
+		Ok(true)
+	}
+
+	/// The tracks the clock waits on, as bound now.
+	fn expect_tracks(&mut self) {
+		self.jitter.expect(
+			(0..self.video.len())
+				.map(|i| (0, i))
+				.chain((0..self.audio.len()).map(|i| (1, i))),
+		);
 	}
 
 	/// Get the next FLV byte chunk, or `None` once the export ends.
@@ -616,6 +837,10 @@ impl<S: Stream> Export<S> {
 		for (name, err) in lost {
 			continued |= self.survive(&name, err)?;
 		}
+		// conservation.tv: a switch that lands moves the track onto a source read next.
+		if self.header_emitted && !self.multitrack {
+			continued |= self.advance_switch(waiter)?;
+		}
 		// A continued track's new source is read now, since nothing else would wake the export for it.
 		if continued {
 			return self.fill(waiter);
@@ -748,6 +973,9 @@ impl<S: Stream> Export<S> {
 		} else {
 			self.rebind(&catalog)?;
 			self.replace_lost()?;
+			if self.target.is_some() {
+				self.retarget()?;
+			}
 			if self.multitrack
 				&& (catalog.video.renditions.len() > self.video.len()
 					|| catalog.audio.renditions.len() > self.audio.len())
@@ -761,11 +989,7 @@ impl<S: Stream> Export<S> {
 		// update races that end on another stream, so only the track's end can say which it
 		// was: a finish ends it cleanly, and a drop is the error the export reports.
 		// Only binding adds tracks, so the clock waits on the bound set as of this update.
-		self.jitter.expect(
-			(0..self.video.len())
-				.map(|i| (0, i))
-				.chain((0..self.audio.len()).map(|i| (1, i))),
-		);
+		self.expect_tracks();
 		Ok(())
 	}
 
@@ -822,6 +1046,14 @@ impl<S: Stream> Export<S> {
 						Container::Legacy | Container::Loc | Container::Raw | Container::Cts
 					)
 			});
+			// conservation.tv: the rendition that suits the size drawn first, when one is set.
+			if self.target.is_some()
+				&& let Some(chosen) = choose_video(catalog, self.target, None, &self.replaced)
+				&& let Some(at) = ranked.iter().position(|(name, _)| **name == chosen)
+			{
+				let chosen = ranked.remove(at);
+				ranked.insert(0, chosen);
+			}
 			ranked
 		};
 
@@ -855,6 +1087,7 @@ impl<S: Stream> Export<S> {
 				dts_reserve: dts_reserve(config),
 				last_dts: None,
 				announced: None,
+				released: None,
 			});
 		}
 		Ok(())
@@ -908,6 +1141,7 @@ impl<S: Stream> Export<S> {
 				dts_reserve: 0,
 				last_dts: None,
 				announced: None,
+				released: None,
 			});
 		}
 		Ok(())
@@ -993,6 +1227,7 @@ impl<S: Stream> Export<S> {
 		}
 		let multitrack = self.multitrack;
 		if is_video {
+			self.video[index].released = Some((timestamp_ms, pts_ms));
 			let track = &self.video[index];
 			let flavor = track.flavor;
 			let track_id = track.track_id;
@@ -1164,6 +1399,61 @@ fn fallback_description(config: &hang::catalog::VideoConfig) -> Option<Bytes> {
 		(VideoCodec::AV1(av1), None) => Some(Bytes::copy_from_slice(&av1c_bytes(av1))),
 		_ => None,
 	}
+}
+
+/// conservation.tv: the single-track video rendition that suits `target`, the size drawn: among
+/// those FLV carries (of `flavor`, once the header fixed it) and not in `skip`, the smallest whose
+/// coded width and height are each at least 98% of the target's, else the largest. Without a
+/// target, or a rendition whose size is listed, the best of them, as upstream ranks them.
+fn choose_video(
+	catalog: &Catalog,
+	target: Option<VideoTarget>,
+	flavor: Option<Flavor>,
+	skip: &std::collections::HashSet<String>,
+) -> Option<String> {
+	let carried: Vec<_> = catalog
+		.video
+		.ranked()
+		.filter(|(name, config)| {
+			let shape = video_flavor(config).ok();
+			shape.is_some()
+				&& flavor.is_none_or(|flavor| shape == Some(flavor))
+				&& matches!(
+					config.container,
+					Container::Legacy | Container::Loc | Container::Raw | Container::Cts
+				) && !skip.contains(*name)
+		})
+		.collect();
+	let best = carried.first().map(|(name, _)| (*name).clone());
+	let Some(target) = target else {
+		return best;
+	};
+	let sized: Vec<(&String, u32, u32)> = carried
+		.iter()
+		.filter_map(|(name, config)| Some((*name, config.coded_width?, config.coded_height?)))
+		.collect();
+	let area = |(_, width, height): &(&String, u32, u32)| u64::from(*width) * u64::from(*height);
+	let covers = |(_, width, height): &&(&String, u32, u32)| {
+		u64::from(*width) * 100 >= u64::from(target.width) * 98
+			&& u64::from(*height) * 100 >= u64::from(target.height) * 98
+	};
+	sized
+		.iter()
+		.filter(covers)
+		.min_by_key(|rendition| area(rendition))
+		.or_else(|| sized.iter().max_by_key(|rendition| area(rendition)))
+		.map(|(name, ..)| (*name).clone())
+		.or(best)
+}
+
+/// [`choose_video`] before the header fixes the codec, for the tests.
+#[cfg(test)]
+pub(super) fn choose_unfixed(
+	catalog: &Catalog,
+	target: Option<VideoTarget>,
+	skip: &std::collections::HashSet<String>,
+) -> Option<String> {
+	choose_video(catalog, target, None, skip)
 }
 
 fn video_flavor(config: &hang::catalog::VideoConfig) -> crate::Result<Flavor> {
