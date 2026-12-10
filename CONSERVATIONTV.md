@@ -122,3 +122,15 @@ session refuses already is: the live dial follows its cost (`DialEntry::switch`,
 replacement session priced at it, and drains the old session once the replacement serves, so the broadcast is on both
 sessions for a moment and never on neither. Only a change of URL, `upstream` or anything else about the dial still
 redials. In `rs/moq-relay/src/cluster.rs`.
+
+### `moq transcode` over the agent's sockets
+
+Upstream's `transcode` dials one `--connect` session and bails without one. With `--relays-socket` it runs over the
+cluster's links instead (`run_held` in `rs/moq-cli/src/transcode.rs`): the cluster's one origin both ways, so the
+source is read from, and the derivative published to, whichever relay serves; with `upstream` on every entry, a
+source learned from one relay is never offered to the other. It stops on a signal and closes its links on the way out.
+The `--connect` path is upstream's, unchanged.
+
+```
+moq --relays-socket P --status-socket P --connect-version moq-lite-07 --broadcast live.hang transcode --rung 360:600000
+```

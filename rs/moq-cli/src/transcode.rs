@@ -152,13 +152,26 @@ pub async fn run(moq: MoqSide, args: Args, net: Net) -> anyhow::Result<()> {
 			.unwrap_or_else(|| format!("{source_path}/transcode.hang")),
 	)?;
 
+	// Point the derivative catalog at the source renditions so players fetch them from the
+	// source directly. An empty reference would name the derivative broadcast itself, which
+	// publishes the rungs and nothing else.
+	let source = source_path
+		.relative(&output_path)
+		.with_context(|| format!("`{output_path}` cannot reference the source broadcast `{source_path}`"))?;
+	config.source = Some(source).filter(|rel| !rel.is_empty());
+
+	// conservation.tv: the relays the agent sends, held as the cluster's peers.
+	if let Some(sockets) = crate::socket::Attachment::new(&moq.sockets) {
+		return run_held(&moq, sockets, source_path, output_path, config).await;
+	}
+
 	// Publish the derivative through one origin and consume the source through
 	// another, over a single auto-reconnecting session.
 	let url = moq
 		.target
 		.url
 		.clone()
-		.context("`transcode` requires a relay: pass --connect <url>")?;
+		.context("`transcode` requires a relay: pass --connect <url> or --relays-socket <path>")?;
 	let publish = moq_tokio::origin::spawn();
 	let remote = moq_tokio::origin::spawn();
 	let session = net
@@ -168,14 +181,6 @@ pub async fn run(moq: MoqSide, args: Args, net: Net) -> anyhow::Result<()> {
 		.connect(url)
 		.await
 		.context("failed to connect")?;
-
-	// Point the derivative catalog at the source renditions so players fetch them from the
-	// source directly. An empty reference would name the derivative broadcast itself, which
-	// publishes the rungs and nothing else.
-	let source = source_path
-		.relative(&output_path)
-		.with_context(|| format!("`{output_path}` cannot reference the source broadcast `{source_path}`"))?;
-	config.source = Some(source).filter(|rel| !rel.is_empty());
 
 	let following = Following {
 		origin: remote.consume(),
@@ -188,6 +193,54 @@ pub async fn run(moq: MoqSide, args: Args, net: Net) -> anyhow::Result<()> {
 		res = following.run() => res,
 		res = session.closed() => Ok(res?),
 	}
+}
+
+/// conservation.tv: transcode over the relays the agent sends (`--relays-socket`): the cluster's one origin both ways,
+/// over the links it holds, so the source is read from, and the derivative published to, whichever relay serves.
+///
+/// One origin for both directions is safe: [`Following`] follows only the source's path, the derivative is at
+/// another, and the origin's hop list keeps a route from coming back. With `upstream` on every entry, the source
+/// learned from one relay is never offered to the other. Runs until the source's following fails, the cluster fails,
+/// or a signal, and closes the links on the way out, so the relays hear a close rather than a timeout.
+async fn run_held(
+	moq: &MoqSide,
+	sockets: crate::socket::Attachment,
+	source_path: moq_net::Path,
+	output_path: moq_net::Path,
+	config: moq_transcode::Config,
+) -> anyhow::Result<()> {
+	let mut signals = moq_relay::shutdown::Signals::new()?;
+	let (cluster, driver) = moq.cluster(Some(sockets.feed.clone()))?;
+	let mut tasks: tokio::task::JoinSet<anyhow::Result<()>> = tokio::task::JoinSet::new();
+	tasks.spawn(driver.run());
+	let cluster = cluster.with_connect(moq.client.clone(), moq.quic.clone());
+	let result = async {
+		let started = cluster.clone().start().await.context("cluster failed to start")?;
+		tasks.spawn(started.run());
+		crate::moq::notify_ready();
+
+		let following = Following {
+			origin: cluster.origin.consume(),
+			publish: cluster.origin.clone(),
+			source_path,
+			output_path,
+			config,
+		};
+		tokio::select! {
+			result = following.run() => result,
+			Some(result) = tasks.join_next() => match result {
+				Ok(Ok(())) => anyhow::bail!("the relay links stopped"),
+				Ok(Err(err)) => Err(err),
+				Err(err) => Err(err).context("a relay link task panicked"),
+			},
+			() = signals.recv() => Ok(()),
+		}
+	}
+	.await;
+	cluster.close().await;
+	tasks.shutdown().await;
+	sockets.close().await;
+	result
 }
 
 /// Each source identity owns a fresh derivative, so its timestamps and track names never

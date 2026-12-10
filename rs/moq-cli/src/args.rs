@@ -3539,4 +3539,34 @@ mod tests {
 			cli.reject(argv[1]).unwrap();
 		}
 	}
+
+	/// The agent's transcoder: over the sockets, `transcode` the only verb.
+	#[cfg(feature = "transcode")]
+	#[test]
+	fn transcode_runs_over_the_sockets() {
+		if !test_env::Env::without(&["MOQ_CONNECT", "MOQ_RELAYS_SOCKET", "MOQ_STATUS_SOCKET"])
+			.set("MOQ_SOCKET_SECRET", "s3cret")
+			.isolate()
+		{
+			return;
+		}
+		let cli = Invocation::try_parse_from([
+			"moq",
+			"--relays-socket",
+			"/tmp/ctv-x/r.sock",
+			"--status-socket",
+			"/tmp/ctv-x/s.sock",
+			"--connect-version",
+			"moq-lite-07",
+			"--broadcast",
+			"live.hang",
+			"transcode",
+			"--rung",
+			"360:600000",
+		])
+		.expect("parse");
+		cli.validate().unwrap();
+		cli.moq.validate().unwrap();
+		assert!(matches!(cli.stages[..], [Command::Transcode(_)]));
+	}
 }
