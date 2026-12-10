@@ -32,13 +32,18 @@ pub enum Error {
 	/// The session offers no stream the stack can publish.
 	#[error("no H.264, H.265, or AAC stream in the session (found {0})")]
 	NoSupportedStream(String),
+
+	/// conservation.tv: the tracks the configuration names cannot be made: a video name for a
+	/// session with more than one video stream, or a name the broadcast already holds.
+	#[error("RTSP tracks: {0}")]
+	Tracks(String),
 }
 
 impl Error {
 	/// Whether redialing with the same URL cannot recover from this failure.
 	pub fn is_final(&self) -> bool {
 		match self {
-			Self::InvalidUrl(_) | Self::Unauthorized(_) | Self::NoSupportedStream(_) => true,
+			Self::InvalidUrl(_) | Self::Unauthorized(_) | Self::NoSupportedStream(_) | Self::Tracks(_) => true,
 			Self::Moq(_) | Self::Mux(_) | Self::Rtsp(_) | Self::Stalled(_) => false,
 		}
 	}

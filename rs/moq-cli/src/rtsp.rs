@@ -21,6 +21,16 @@ pub struct ImportArgs {
 	/// Pull `rtsp://[user:pass@]host[:port]/path`, such as an IP camera's stream.
 	#[usage(name = "rtsp-connect", long = "connect", value_name = "URL")]
 	pub connect: Url,
+
+	/// conservation.tv: a smaller picture the camera encodes itself, published as a rendition of the same broadcast
+	/// (`video/<shorter side>p`), pulled from its own `rtsp://` URL; repeatable. With any, the camera's own picture is
+	/// named for its shorter side and its sound `audio/source`.
+	#[usage(
+		long = "camera-size",
+		value_name = "WIDTHxHEIGHT@BITRATE=URL",
+		help_heading = "conservation.tv"
+	)]
+	pub camera_size: Vec<crate::ladder::CameraSize>,
 }
 
 /// Pull `url` into the Origin as `target.name` until a fatal error, reconnecting with backoff.

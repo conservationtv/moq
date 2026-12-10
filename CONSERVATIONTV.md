@@ -166,3 +166,27 @@ type.
 MOQ_SOCKET_SECRET=… moq --relays-socket P --status-socket P --broadcast live.hang/transcode.hang \
   export rtmp --connect rtmp://127.0.0.1/live/input --delay 800ms --rendition-selection-socket P
 ```
+
+### `import rtsp --camera-size`: a camera's other sizes in one broadcast
+
+Replaces the 0.14 fork's `import rtmp --camera-size`. A camera that encodes more than one size is pulled as one
+broadcast:
+
+```
+moq --relays-socket P --status-socket P --broadcast cam.hang import rtsp --connect rtsp://cam/main \
+  --camera-size 640x360@600000=rtsp://cam/sub
+```
+
+- The main session's picture is named for its shorter side as the SDP describes it after DESCRIBE (`video/1080p`),
+  or `video/source` when the SDP gives no size. Its sound is `audio/source`.
+- Each `--camera-size WxH@BITRATE=rtsp://…` is its own RTSP session, muted (its AAC is never SETUP), published as
+  `video/<min(W,H)>p` in the main session's catalog under the same `sync.clock`.
+- A size is pulled once the main session has published its catalog and for as long as the main session runs. A
+  size that cannot be pulled is retried with backoff; one that was listed and then lost stays lost until the main
+  session restarts. A jump in the main session's timeline restarts the whole broadcast, sizes included.
+
+On-demand sizes (pulled only while someone reads them) were tried first and not shipped:
+`catalog::Producer::acquire` refuses a name the catalog already lists (`Duplicate`), so a size could not be listed
+before it is pulled, and a track name re-created after it stops would restart at group 0. Every size is pulled for as
+long as the main one. The naming is `moq_rtsp::Tracks` / `moq_rtsp::VideoName` in `rs/moq-rtsp/src/client.rs`; the
+pairing is `rs/moq-cli/src/ladder.rs`.

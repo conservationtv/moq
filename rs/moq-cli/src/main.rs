@@ -13,6 +13,7 @@ mod complete;
 mod devices;
 mod fetch;
 mod hls;
+mod ladder;
 mod moq;
 mod play;
 mod publish;
@@ -905,6 +906,10 @@ fn spawn_import(
 				} else if let Some(url) = srt.connect {
 					tasks.spawn(srt::connect_import(target(name), url, srt.latency.into(), program));
 				}
+			}
+			// conservation.tv: the camera's own sizes beside its picture, when any is given.
+			ImportSource::Rtsp(rtsp) if !rtsp.camera_size.is_empty() => {
+				tasks.spawn(ladder::import(target(name), rtsp.connect, rtsp.camera_size));
 			}
 			ImportSource::Rtsp(rtsp) => {
 				tasks.spawn(rtsp::connect_import(target(name), rtsp.connect));

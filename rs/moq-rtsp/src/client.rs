@@ -92,6 +92,9 @@ pub struct Config {
 	/// [`timeout`](Self::timeout) from firing. 30 s by default: generous, since a camera's
 	/// "smart" codec can stretch the keyframe interval well past 10 s.
 	pub keyframe_timeout: std::time::Duration,
+
+	/// conservation.tv: how a session's tracks are named, and whether its sound is published.
+	pub tracks: Tracks,
 }
 
 impl Default for Config {
@@ -99,6 +102,52 @@ impl Default for Config {
 		Self {
 			timeout: TIMEOUT,
 			keyframe_timeout: KEYFRAME_TIMEOUT,
+			tracks: Tracks::default(),
+		}
+	}
+}
+
+/// conservation.tv: how a session's tracks are named, and whether its sound is published.
+///
+/// By default every track gets a minted name (`N.avc3`, `N.hev1`, `N.aac`), as upstream. A name given
+/// here is created as is, failing the session with [`Error::Tracks`] if the broadcast already holds
+/// it; a video name is for a session with one video stream.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct Tracks {
+	/// The video track's name.
+	pub video: VideoName,
+	/// The audio track's name, in place of a minted `N.aac`.
+	pub audio: Option<String>,
+	/// Publish no sound, never asking for it: for a second picture of a camera whose sound another
+	/// session carries.
+	pub mute: bool,
+}
+
+/// conservation.tv: what a session's video track is called.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum VideoName {
+	/// A minted `N.avc3` / `N.hev1`, as upstream.
+	#[default]
+	Minted,
+	/// This name.
+	Named(String),
+	/// `video/<shorter side>p`, its picture's shorter side read from the stream's parameter sets
+	/// after DESCRIBE, or this fallback when the SDP carries none.
+	ShortSide(String),
+}
+
+impl VideoName {
+	/// The name for a stream whose SDP describes a picture of `dimensions`, if any; `None` to mint one.
+	fn resolve(&self, dimensions: Option<(u32, u32)>) -> Option<String> {
+		match self {
+			Self::Minted => None,
+			Self::Named(name) => Some(name.clone()),
+			Self::ShortSide(fallback) => Some(match dimensions {
+				Some((width, height)) if width > 0 && height > 0 => format!("video/{}p", width.min(height)),
+				_ => fallback.clone(),
+			}),
 		}
 	}
 }
@@ -116,6 +165,8 @@ pub struct Client {
 	timeout: std::time::Duration,
 	/// [`Config::keyframe_timeout`].
 	keyframe_timeout: std::time::Duration,
+	/// [`Config::tracks`].
+	tracks: Tracks,
 	/// [`MAX_FORWARD`], shortened by tests.
 	max_forward: std::time::Duration,
 	/// [`REPORT_INTERVAL`], shortened by tests.
@@ -128,6 +179,7 @@ impl Client {
 		let Config {
 			timeout,
 			keyframe_timeout,
+			tracks,
 		} = config;
 		if url.scheme() != "rtsp" {
 			return Err(Error::InvalidUrl(format!(
@@ -163,6 +215,7 @@ impl Client {
 			creds,
 			timeout,
 			keyframe_timeout,
+			tracks,
 			max_forward: MAX_FORWARD,
 			report_wait: REPORT_INTERVAL,
 		})
@@ -209,6 +262,8 @@ impl Client {
 			let kind = match (stream.media(), stream.encoding_name()) {
 				("video", "h264") => Kind::H264,
 				("video", "h265") => Kind::H265,
+				// conservation.tv: a muted session never asks for its sound.
+				("audio", "mpeg4-generic") if self.tracks.mute => continue,
 				("audio", "mpeg4-generic") => Kind::Aac,
 				(media, encoding) => {
 					skipped.push(format!("{media}/{encoding}"));
@@ -224,6 +279,13 @@ impl Client {
 		}
 		if !skipped.is_empty() {
 			tracing::warn!(%url, skipped = %skipped.join(", "), "skipping RTSP streams with a codec the stack cannot play");
+		}
+		// conservation.tv: a video name names the session's one picture.
+		let videos = tracks.iter().filter(|(_, kind)| *kind != Kind::Aac).count();
+		if self.tracks.video != VideoName::Minted && videos > 1 {
+			return Err(Error::Tracks(format!(
+				"a video track name is for a session with one video stream, and this one has {videos}"
+			)));
 		}
 
 		for (index, _) in &tracks {
@@ -253,16 +315,30 @@ impl Client {
 		// A failure here aborts the tracks already made rather than leaving `Drop` to finish them.
 		let built = (|| -> Result<()> {
 			for (index, kind) in &tracks {
+				// conservation.tv: the name the configuration gives, or a minted one.
+				let named = |name: Option<String>, suffix: &str, info: moq_net::track::Info| match name {
+					Some(name) => broadcast
+						.create_track(name.clone(), info)
+						.ok_or_else(|| Error::Tracks(format!("the broadcast already holds a track named {name}"))),
+					None => Ok(broadcast.unique_track(suffix, info)),
+				};
+				let video_name = || {
+					let dimensions = match session.streams()[*index].parameters() {
+						Some(ParametersRef::Video(params)) => Some(params.pixel_dimensions()),
+						_ => None,
+					};
+					self.tracks.video.resolve(dimensions)
+				};
 				let track = match kind {
 					Kind::H264 => {
-						let track = broadcast.unique_track(".avc3", catalog.track_info(hang::catalog::PRIORITY.video));
+						let track = named(video_name(), ".avc3", catalog.track_info(hang::catalog::PRIORITY.video))?;
 						Track::Video(Box::new(Video::H264 {
 							split: h264::Split::new(),
 							import: h264::Import::new(track, reserved.clone(), Default::default())?,
 						}))
 					}
 					Kind::H265 => {
-						let track = broadcast.unique_track(".hev1", catalog.track_info(hang::catalog::PRIORITY.video));
+						let track = named(video_name(), ".hev1", catalog.track_info(hang::catalog::PRIORITY.video))?;
 						Track::Video(Box::new(Video::H265 {
 							split: h265::Split::new(),
 							import: h265::Import::new(track, reserved.clone(), Default::default())?,
@@ -273,7 +349,11 @@ impl Client {
 							return Err(Error::Rtsp("AAC stream without an AudioSpecificConfig".to_string()));
 						};
 						let config = aac::config(params.extra_data())?;
-						let track = broadcast.unique_track(".aac", catalog.track_info(hang::catalog::PRIORITY.audio));
+						let track = named(
+							self.tracks.audio.clone(),
+							".aac",
+							catalog.track_info(hang::catalog::PRIORITY.audio),
+						)?;
 						Track::Aac {
 							import: Box::new(aac::Import::new(track, reserved.clone(), config)?),
 							join: moq_mux::container::Join::default(),
@@ -1209,6 +1289,112 @@ mod tests {
 			LEAD.as_micros() + 42_666,
 			"two AAC frames past the session start, after the lead"
 		);
+	}
+
+	/// conservation.tv: a client naming its session's tracks as `tracks` says.
+	fn named(url: Url, tracks: Tracks) -> Client {
+		let config = Config {
+			tracks,
+			..Config::default()
+		};
+		Client::new(url, config).unwrap().waiting(Duration::ZERO)
+	}
+
+	/// conservation.tv: pull one keyframe from a session of `media` named as `tracks` says, returning the first
+	/// catalog with `video` video and `audio` audio renditions.
+	async fn pull_named(
+		media: Vec<Media>,
+		tracks: Tracks,
+		video: usize,
+		audio: usize,
+	) -> moq_mux::catalog::hang::Catalog {
+		let server = Server::bind(media).await;
+		let (broadcast, catalog) = broadcast();
+		let client = named(server.url(), tracks);
+		let pull = tokio::spawn({
+			let (broadcast, catalog) = (broadcast.clone(), catalog.clone());
+			async move { client.pull(&broadcast, &catalog).await }
+		});
+		let mut session = within("PLAY", server.accept(1000)).await;
+		session
+			.video(0, 1000, &[fake::H264_SPS, fake::H264_PPS, fake::H264_IDR])
+			.await;
+		if audio > 0 {
+			session.aac(1, 1000 + 2048, b"audio").await;
+		}
+		session.video(0, 1000 + FRAME, &[fake::H264_SLICE]).await;
+		let snapshot = catalog_with(&catalog, video, audio).await;
+		session.close().await;
+		assert_eq!(within("the pull", pull).await.unwrap().unwrap(), End::Closed);
+		snapshot
+	}
+
+	/// conservation.tv: the main picture is named for its shorter side, read from the SDP's parameter sets, and its
+	/// sound as given.
+	#[tokio::test]
+	async fn tracks_are_named_for_the_pictures_short_side() {
+		let tracks = Tracks {
+			video: VideoName::ShortSide("video/source".to_string()),
+			audio: Some("audio/source".to_string()),
+			mute: false,
+		};
+		let snapshot = pull_named(vec![Media::H264 { sprop: true }, Media::Aac], tracks, 1, 1).await;
+		assert!(snapshot.video.renditions.contains_key("video/240p"), "{snapshot:?}");
+		assert!(snapshot.audio.renditions.contains_key("audio/source"), "{snapshot:?}");
+	}
+
+	/// conservation.tv: an SDP without parameter sets says no size, so the main picture takes the fallback name.
+	#[tokio::test]
+	async fn a_picture_without_a_described_size_takes_the_fallback() {
+		let tracks = Tracks {
+			video: VideoName::ShortSide("video/source".to_string()),
+			..Tracks::default()
+		};
+		let snapshot = pull_named(vec![Media::H264 { sprop: false }], tracks, 1, 0).await;
+		assert!(snapshot.video.renditions.contains_key("video/source"), "{snapshot:?}");
+	}
+
+	/// conservation.tv: a muted session publishes its picture under the name given, and no sound.
+	#[tokio::test]
+	async fn a_muted_session_publishes_no_sound() {
+		let tracks = Tracks {
+			video: VideoName::Named("video/120p".to_string()),
+			mute: true,
+			..Tracks::default()
+		};
+		let snapshot = pull_named(vec![Media::H264 { sprop: true }, Media::Aac], tracks, 1, 0).await;
+		assert!(snapshot.video.renditions.contains_key("video/120p"), "{snapshot:?}");
+		assert!(snapshot.audio.renditions.is_empty(), "{snapshot:?}");
+	}
+
+	/// conservation.tv: a video name cannot name two pictures, nor a track the broadcast already holds.
+	#[tokio::test]
+	async fn a_video_name_that_cannot_be_made_is_refused() {
+		let tracks = Tracks {
+			video: VideoName::Named("video/360p".to_string()),
+			..Tracks::default()
+		};
+		// The server answers DESCRIBE as it accepts; the pull is refused before it would PLAY.
+		let serve = |server: Server| tokio::spawn(async move { server.accept(1000).await });
+		let server = Server::bind(vec![Media::H264 { sprop: true }, Media::H265]).await;
+		let url = server.url();
+		let _serving = serve(server);
+		let (two, catalog) = broadcast();
+		let err = within("the pull", named(url, tracks.clone()).pull(&two, &catalog))
+			.await
+			.unwrap_err();
+		assert!(matches!(err, Error::Tracks(_)), "{err}");
+		assert!(err.is_final());
+
+		let server = Server::bind(vec![Media::H264 { sprop: true }]).await;
+		let url = server.url();
+		let _serving = serve(server);
+		let (held, catalog) = broadcast();
+		let _taken = held.create_track("video/360p", None).unwrap();
+		let err = within("the pull", named(url, tracks).pull(&held, &catalog))
+			.await
+			.unwrap_err();
+		assert!(matches!(err, Error::Tracks(_)), "{err}");
 	}
 
 	/// An H.264 recovery point starts the broadcast, though retina flags only an IDR as a
