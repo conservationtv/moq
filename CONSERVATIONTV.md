@@ -112,3 +112,13 @@ the report keeps its RTT, loss and send estimate.
 
 The deployed relays run upstream's image and never build a `Feed`. Path-token entries still appear in the CLI's own
 `info` logs (the dialer logs the peer's URL with its path); the Cloudflare gateway is the only one with such URLs.
+
+### A relay's cost changes without dropping its link
+
+Upstream redials a peer whose cost changed: the task holding the live session is cancelled and another started, so the
+link stops carrying media until the new one connects. The agent re-prices its relays as they go down and come back,
+so a failover would drop the one link still carrying the broadcast. A cost change is now handled as a token the live
+session refuses already is: the live dial follows its cost (`DialEntry::switch`, `Credential::cost`), dials a
+replacement session priced at it, and drains the old session once the replacement serves, so the broadcast is on both
+sessions for a moment and never on neither. Only a change of URL, `upstream` or anything else about the dial still
+redials. In `rs/moq-relay/src/cluster.rs`.

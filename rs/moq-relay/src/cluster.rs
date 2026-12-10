@@ -252,13 +252,16 @@ struct DialTarget {
 
 impl DialTarget {
 	/// Whether `other` dials the same session as this, differing at most in its
-	/// [`token`](Self::token), which a live session renews rather than redials.
+	/// [`token`](Self::token), which a live session renews rather than redials, and (conservation.tv) its
+	/// [`cost`](Self::cost), which a live dial follows by replacing its session.
 	fn same_dial(&self, other: &Self) -> bool {
 		let Self {
 			key,
 			url,
 			urls,
-			cost,
+			// conservation.tv: a cost change reaches the running dial too, which replaces its session make-before-break
+			// (see `run_remote_session`), so a relay re-priced on a failover keeps carrying media meanwhile.
+			cost: _,
 			fingerprint,
 			lan,
 			upstream,
@@ -267,7 +270,6 @@ impl DialTarget {
 		*key == other.key
 			&& *url == other.url
 			&& *urls == other.urls
-			&& *cost == other.cost
 			&& *fingerprint == other.fingerprint
 			&& *lan == other.lan
 			&& *upstream == other.upstream
@@ -444,6 +446,15 @@ impl DialSources {
 /// A peer's own [`DialTarget::token`], which its dial task follows live.
 type PeerToken = tokio::sync::watch::Receiver<Option<String>>;
 
+/// conservation.tv: a peer's [`DialTarget::cost`], which its dial task follows live.
+type PeerCost = tokio::sync::watch::Receiver<Option<u64>>;
+
+/// What a live dial follows of its active target: its token and (conservation.tv) its cost.
+struct PeerLive {
+	token: PeerToken,
+	cost: PeerCost,
+}
+
 /// One entry in [`DialMap`].
 struct DialEntry {
 	/// The live dial, or a finished one's stale key, which names nothing.
@@ -452,27 +463,49 @@ struct DialEntry {
 	active: DialSource,
 	/// The active target's token, which the live dial presents.
 	token: tokio::sync::watch::Sender<Option<String>>,
+	/// conservation.tv: the active target's cost, which the live dial's session is priced at.
+	cost: tokio::sync::watch::Sender<Option<u64>>,
 }
 
 impl DialEntry {
-	/// Make `to` the live dial's target in place of `from`: a token-only change
+	/// Make `to` the live dial's target in place of `from`: a token or cost change
 	/// reaches the running dial, and anything else replaces it.
 	fn switch<T>(
 		&mut self,
 		tasks: &mut kio::Tasks<T>,
 		from: &DialTarget,
 		to: DialTarget,
-		dial: &mut impl FnMut(DialTarget, PeerToken) -> T,
+		dial: &mut impl FnMut(DialTarget, PeerLive) -> T,
 	) {
 		if *from == to {
 			return;
 		}
-		self.token.send_replace(to.token.clone());
+		// Only what changed wakes the dial.
+		self.token
+			.send_if_modified(|token| replace_if_changed(token, to.token.clone()));
+		self.cost.send_if_modified(|cost| replace_if_changed(cost, to.cost));
 		if !from.same_dial(&to) {
 			tasks.remove(self.task);
-			self.task = tasks.insert(dial(to, self.token.subscribe()));
+			self.task = tasks.insert(dial(to, self.live()));
 		}
 	}
+
+	/// What a new dial of this entry follows.
+	fn live(&self) -> PeerLive {
+		PeerLive {
+			token: self.token.subscribe(),
+			cost: self.cost.subscribe(),
+		}
+	}
+}
+
+/// Set `current` to `next`, saying whether it changed.
+fn replace_if_changed<T: PartialEq>(current: &mut T, next: T) -> bool {
+	if *current == next {
+		return false;
+	}
+	*current = next;
+	true
 }
 
 /// The in-flight cluster dials, keyed by canonical peer identity, and the tasks
@@ -509,7 +542,7 @@ impl<T> DialMap<T> {
 	/// configuration. `dial` builds the task for a target that needs one, following
 	/// the peer's token. This relay's own node is skipped, so a peer list shared by
 	/// every node can name it.
-	fn upsert(&mut self, target: DialTarget, source: DialSource, dial: &mut impl FnMut(DialTarget, PeerToken) -> T) {
+	fn upsert(&mut self, target: DialTarget, source: DialSource, dial: &mut impl FnMut(DialTarget, PeerLive) -> T) {
 		if self.own.as_ref() == Some(&target.key) {
 			tracing::debug!(peer = %target.key, ?source, "skipping this relay's own node");
 			return;
@@ -527,7 +560,12 @@ impl<T> DialMap<T> {
 
 		let key = target.key.clone();
 		let token = tokio::sync::watch::Sender::new(target.token.clone());
-		let task = self.tasks.insert(dial(target.clone(), token.subscribe()));
+		let cost = tokio::sync::watch::Sender::new(target.cost);
+		let live = PeerLive {
+			token: token.subscribe(),
+			cost: cost.subscribe(),
+		};
+		let task = self.tasks.insert(dial(target.clone(), live));
 		let mut sources = DialSources::default();
 		sources.set(source, target);
 		self.entries.insert(
@@ -537,13 +575,14 @@ impl<T> DialMap<T> {
 				sources,
 				active: source,
 				token,
+				cost,
 			},
 		);
 	}
 
 	/// Release one source. If it owned the live dial, switch to a remaining
 	/// source's latest target or abandon the peer when no source remains.
-	fn release(&mut self, peer: &PeerKey, source: DialSource, dial: &mut impl FnMut(DialTarget, PeerToken) -> T) {
+	fn release(&mut self, peer: &PeerKey, source: DialSource, dial: &mut impl FnMut(DialTarget, PeerLive) -> T) {
 		let Some(entry) = self.entries.get_mut(peer) else {
 			return;
 		};
@@ -572,7 +611,7 @@ impl<T> DialMap<T> {
 	fn reconcile_api(
 		&mut self,
 		desired: &HashMap<PeerKey, DialTarget>,
-		dial: &mut impl FnMut(DialTarget, PeerToken) -> T,
+		dial: &mut impl FnMut(DialTarget, PeerLive) -> T,
 	) {
 		for target in desired.values() {
 			self.upsert(target.clone(), DialSource::Api, dial);
@@ -1287,6 +1326,10 @@ struct Credential {
 	peer: PeerToken,
 	/// `None` for a LAN dial, which never presents [`Config::token`].
 	cluster: Option<PeerToken>,
+	/// conservation.tv: the dial's cost as it changes, or `None` to keep [`Self::priced`].
+	cost: Option<PeerCost>,
+	/// The target's cost when the dial started.
+	priced: Option<u64>,
 }
 
 impl Credential {
@@ -1295,6 +1338,22 @@ impl Credential {
 		Self {
 			peer,
 			cluster: (!target.lan).then(|| cluster.clone()),
+			cost: None,
+			priced: target.cost,
+		}
+	}
+
+	/// conservation.tv: follow the dial's cost as well as its token.
+	fn with_cost(mut self, cost: PeerCost) -> Self {
+		self.cost = Some(cost);
+		self
+	}
+
+	/// conservation.tv: the cost to price a session at now, marking it seen.
+	fn cost(&mut self) -> Option<u64> {
+		match &mut self.cost {
+			Some(cost) => *cost.borrow_and_update(),
+			None => self.priced,
 		}
 	}
 
@@ -1312,19 +1371,24 @@ impl Credential {
 			.collect()
 	}
 
-	/// Resolve once a source changes. A source whose sender is gone never changes again.
+	/// Resolve once a source (or, conservation.tv, the cost) changes. A source whose sender is gone never changes
+	/// again.
 	async fn changed(&mut self) {
-		async fn changed(source: &mut PeerToken) {
+		async fn changed<T>(source: &mut tokio::sync::watch::Receiver<T>) {
 			if source.changed().await.is_err() {
 				std::future::pending::<()>().await;
 			}
 		}
-		match &mut self.cluster {
-			Some(cluster) => tokio::select! {
-				() = changed(&mut self.peer) => {}
-				() = changed(cluster) => {}
-			},
-			None => changed(&mut self.peer).await,
+		async fn maybe<T>(source: Option<&mut tokio::sync::watch::Receiver<T>>) {
+			match source {
+				Some(source) => changed(source).await,
+				None => std::future::pending().await,
+			}
+		}
+		tokio::select! {
+			() = changed(&mut self.peer) => {}
+			() = maybe(self.cluster.as_mut()) => {}
+			() = maybe(self.cost.as_mut()) => {}
 		}
 	}
 }
@@ -1506,17 +1570,19 @@ impl Renewal {
 }
 
 /// Build the task that dials and redials one peer.
-fn dialer<'a>(cluster: &'a Cluster, token: &'a PeerToken) -> impl FnMut(DialTarget, PeerToken) -> Child<()> + 'a {
-	move |target, peer| {
+fn dialer<'a>(cluster: &'a Cluster, token: &'a PeerToken) -> impl FnMut(DialTarget, PeerLive) -> Child<()> + 'a {
+	move |target, live| {
 		// Logged by key, never by the target's URL, so an inline query stays out of the logs.
 		tracing::info!(peer = %target.key, lan = target.lan, "dialing cluster peer");
 		// Registered now, so `/nodes` lists the peer before its first attempt.
 		let dial = cluster.shared.nodes.dial(&target.key);
 		Child::new(
 			"cluster dial",
-			cluster
-				.clone()
-				.supervise_remote(Credential::new(&target, peer, token), target, dial),
+			cluster.clone().supervise_remote(
+				Credential::new(&target, live.token, token).with_cost(live.cost),
+				target,
+				dial,
+			),
 		)
 	}
 }
@@ -2502,7 +2568,8 @@ impl Cluster {
 	/// nothing, keeping the current dials.
 	fn apply_peer_list(list: Vec<Peer>, commands: &DialCommands) {
 		// Dedupe on stable identity, while retaining the full dial configuration so a
-		// cost or credential update replaces the existing session.
+		// credential update is renewed on the existing session and (conservation.tv) a cost
+		// update replaces the session once its successor serves.
 		let desired = match parse_peer_list(list) {
 			Ok(desired) => desired,
 			Err(err) => {
@@ -2645,14 +2712,11 @@ impl Cluster {
 			.stats
 			.tier(self.cluster_tier())
 			.session(moq_net::stats::SessionInfo::new(Path::empty()));
-		let mut client = client
+		let client = client
 			.with_publisher(origin.consume().with_hidden(true))
 			.with_subscriber(origin)
 			.with_stats(stats)
 			.with_limits(self.shared.peer_limits);
-		if let Some(cost) = target.cost {
-			client = client.with_cost(cost);
-		}
 		// One node for every session this attempt dials, so a replacement that takes over
 		// from a session that could not renew its token in band is the same peer
 		// reconnecting: routes learned on either stay off both.
@@ -2682,13 +2746,20 @@ impl Cluster {
 		// already rank as draining, below the replacement's once those are eligible in the
 		// same claim, and the redial after that close finds the replacement.
 		let client = client.with_reconnect(true).with_restart(moq_tokio::Restart::Handoff);
-		let connect = |id: u64, tokens: Vec<moq_net::auth::Token>| {
-			Leg::new(id, client.clone().with_credentials(tokens).connect(addrs.clone()))
+		// conservation.tv: each session is priced as it is dialed, so a cost change is a replacement, as a token the
+		// live session refuses in band is: the broadcast is on both sessions for a moment, and never on neither.
+		let connect = |id: u64, tokens: Vec<moq_net::auth::Token>, cost: Option<u64>| {
+			let client = match cost {
+				Some(cost) => client.clone().with_cost(cost),
+				None => client.clone(),
+			};
+			Leg::new(id, client.with_credentials(tokens).connect(addrs.clone()))
 		};
 
 		let mut presented = credential.current();
+		let mut cost = credential.cost();
 		reporter.presenting(&presented);
-		let mut live = connect(id, presented.clone());
+		let mut live = connect(id, presented.clone(), cost);
 		let mut renewal = Renewal::Settled;
 		// Spaces out replacements the peer keeps refusing, while the live session serves.
 		let mut retry = Redial::default();
@@ -2696,7 +2767,7 @@ impl Cluster {
 		let mut shutdown = self.shared.shutdown.clone();
 		loop {
 			dial.observe(live.id, &live.observation);
-			reporter.observe(&live.observation, &live.monitor, target.cost);
+			reporter.observe(&live.observation, &live.monitor, cost);
 			*connected |= live.observation.connects > 0;
 			tokio::select! {
 				biased;
@@ -2745,16 +2816,31 @@ impl Cluster {
 					Err(err) => {
 						reporter.refused_in_band(&err);
 						tracing::info!(%err, "the live session did not take the new token; dialing a replacement");
-						renewal = Renewal::Replacing(Box::new(connect(self.next_connection_id(), presented.clone())));
+						renewal = Renewal::Replacing(Box::new(connect(self.next_connection_id(), presented.clone(), cost)));
 					}
 				},
 				Renewed::Retry => {
-					renewal = Renewal::Replacing(Box::new(connect(self.next_connection_id(), presented.clone())));
+					renewal = Renewal::Replacing(Box::new(connect(self.next_connection_id(), presented.clone(), cost)));
 				}
 				},
 				() = credential.changed() => {
 					let tokens = credential.current();
-					if tokens == presented {
+					let priced = credential.cost();
+					if tokens == presented && priced == cost {
+						continue;
+					}
+					// conservation.tv: a new cost is a new session, presenting the latest tokens, which replaces the
+					// live one once it serves.
+					if priced != cost {
+						cost = priced;
+						if tokens != presented {
+							presented = tokens;
+							reporter.presenting(&presented);
+							live.connecting.tokens().set(presented.clone());
+						}
+						tracing::info!(?cost, "the peer's cost changed; dialing a replacement priced at it");
+						retry = Redial::default();
+						renewal = Renewal::Replacing(Box::new(connect(self.next_connection_id(), presented.clone(), cost)));
 						continue;
 					}
 					presented = tokens;
@@ -2768,7 +2854,7 @@ impl Cluster {
 						// as it does, so dropping every token takes a session dialed without one. So
 						// does a replacement under way, which presents what it was dialed with.
 						(_, true) | (Renewal::Replacing(_) | Renewal::Waiting(_), false) => {
-							Renewal::Replacing(Box::new(connect(self.next_connection_id(), presented.clone())))
+							Renewal::Replacing(Box::new(connect(self.next_connection_id(), presented.clone(), cost)))
 						}
 						(Renewal::Settled | Renewal::Answering(_), false) => {
 							Renewal::Answering(Box::pin(async move { set.answered().await }))
@@ -3539,12 +3625,12 @@ mod tests {
 	}
 
 	/// Dials nothing: fails the test if the dial map starts a dial.
-	fn no_dial(target: DialTarget, _: PeerToken) -> Placeholder {
+	fn no_dial(target: DialTarget, _: PeerLive) -> Placeholder {
 		panic!("must not dial {}", target.key)
 	}
 
 	/// Records each dial the map starts.
-	fn recording(dialed: &mut Vec<DialTarget>) -> impl FnMut(DialTarget, PeerToken) -> Placeholder + '_ {
+	fn recording(dialed: &mut Vec<DialTarget>) -> impl FnMut(DialTarget, PeerLive) -> Placeholder + '_ {
 		|target, _| {
 			dialed.push(target);
 			placeholder
@@ -3662,7 +3748,11 @@ mod tests {
 	fn inactive_source_update_applies_on_takeover() {
 		let mut dialed = DialMap::new(None);
 		let seed = DialTarget::parse("https://peer.example/?cost=1").unwrap();
-		let api = DialTarget::parse("https://peer.example/?cost=3").unwrap();
+		// conservation.tv: a cost difference alone is followed in place now, so the sources differ in `upstream`.
+		let api = DialTarget {
+			upstream: true,
+			..DialTarget::parse("https://peer.example/?cost=3").unwrap()
+		};
 		seeded(&mut dialed, seed.clone(), DialSource::Static);
 		let old = dialed.entries[&seed.key].task;
 
@@ -3717,15 +3807,42 @@ mod tests {
 		assert!(spawned[0] == new);
 	}
 
-	/// A cost-only API update has the same identity but different SETUP input, so
-	/// it must replace the live task instead of being mistaken for an unchanged
-	/// peer.
+	/// Anything about the dial but its token or cost, here `upstream`, replaces the live task.
 	#[test]
-	fn reconcile_api_replaces_cost_only_change() {
+	fn reconcile_api_replaces_an_upstream_change() {
 		let old = DialTarget::parse("https://peer.example/?cost=1").unwrap();
-		let new = DialTarget::parse("https://peer.example/?cost=2").unwrap();
-		assert!(old != new);
+		let new = DialTarget {
+			upstream: true,
+			..old.clone()
+		};
+		assert!(!old.same_dial(&new));
 		assert_api_replaces(old, new);
+	}
+
+	/// conservation.tv: a cost-only API update has the same identity but different SETUP input, so it reaches the
+	/// live dial, which replaces its session once the successor serves, rather than being cancelled and redialed
+	/// (which would drop the link carrying the media until the new one connects).
+	#[test]
+	fn reconcile_api_reprices_a_cost_only_change_in_place() {
+		let old = DialTarget::parse("https://peer.example/?cost=1&jwt=t").unwrap();
+		let new = DialTarget::parse("https://peer.example/?cost=100&jwt=t").unwrap();
+		assert!(old != new && old.same_dial(&new));
+		let mut dialed: DialMap<Placeholder> = DialMap::new(None);
+		let mut lives = Vec::new();
+		dialed.upsert(old.clone(), DialSource::Api, &mut |_, live: PeerLive| {
+			lives.push(live);
+			placeholder
+		});
+		let task = dialed.entries[&old.key].task;
+
+		dialed.reconcile_api(&[(new.key.clone(), new)].into_iter().collect(), &mut no_dial);
+		assert_eq!(dialed.entries[&old.key].task, task, "the live dial is kept");
+		let [live] = &mut lives[..] else {
+			panic!("one dial");
+		};
+		assert!(live.cost.has_changed().unwrap());
+		assert_eq!(*live.cost.borrow_and_update(), Some(100));
+		assert!(!live.token.has_changed().unwrap(), "the token is unchanged");
 	}
 
 	/// An identical API render keeps the live task, avoiding connection churn.
@@ -3749,8 +3866,8 @@ mod tests {
 		let mut dialed: DialMap<Placeholder> = DialMap::new(None);
 		let mut tokens = Vec::new();
 		let old = DialTarget::parse("https://peer.example/?jwt=old").unwrap();
-		dialed.upsert(old.clone(), DialSource::Api, &mut |_, token| {
-			tokens.push(token);
+		dialed.upsert(old.clone(), DialSource::Api, &mut |_, live: PeerLive| {
+			tokens.push(live.token);
 			placeholder
 		});
 		let task = dialed.entries[&old.key].task;
@@ -3766,13 +3883,17 @@ mod tests {
 		assert_eq!(token.borrow_and_update().as_deref(), Some("new"));
 
 		// Anything else about the dial still replaces it, with the latest token.
-		let moved = DialTarget::parse("https://peer.example/?jwt=newer&cost=2").unwrap();
+		let moved = DialTarget::parse("https://peer.example/?jwt=newer").unwrap();
+		let moved = DialTarget {
+			upstream: true,
+			..moved
+		};
 		let mut spawned = Vec::new();
 		dialed.reconcile_api(
 			&[(moved.key.clone(), moved)].into_iter().collect(),
 			&mut recording(&mut spawned),
 		);
-		assert_eq!(spawned.len(), 1, "a cost change redials");
+		assert_eq!(spawned.len(), 1, "an upstream change redials");
 		assert_eq!(token.borrow_and_update().as_deref(), Some("newer"));
 	}
 
@@ -3784,8 +3905,8 @@ mod tests {
 		let seed = DialTarget::parse("https://peer.example/?jwt=seed").unwrap();
 		let api = DialTarget::parse("https://peer.example/?jwt=api").unwrap();
 		let mut tokens = Vec::new();
-		dialed.upsert(api.clone(), DialSource::Api, &mut |_, token| {
-			tokens.push(token);
+		dialed.upsert(api.clone(), DialSource::Api, &mut |_, live: PeerLive| {
+			tokens.push(live.token);
 			placeholder
 		});
 		seeded(&mut dialed, seed.clone(), DialSource::Static);
@@ -4834,6 +4955,78 @@ mod tests {
 		let ended = first.closed().now_or_never().is_some();
 		let seen = seen.lock().unwrap().clone();
 		(seen, net.accepted("b"), ended)
+	}
+
+	/// conservation.tv: dial `b` priced at 1, re-price the link at 100, and report how many sessions `b` accepted,
+	/// whether the first one's lease ended, and whether it was still live when the second was admitted.
+	#[cfg(feature = "test-support")]
+	async fn reprice_over(version: &'static str) -> (usize, bool, bool) {
+		use std::time::Duration;
+
+		let spawn = |options: Options| {
+			let (cluster, driver) = Cluster::new(options).expect("cluster");
+			drop(kio::clock::sim::spawn(
+				async move { driver.run().await.expect("driver") },
+			));
+			cluster
+		};
+		let net = crate::sim::Net::new();
+		let b = spawn(net.options("b", &[]));
+		let (auth, mut admissions) = crate::auth::Auth::embedded("b");
+		let leases: Arc<Mutex<Vec<moq_auth::lease::Producer>>> = Arc::new(Mutex::new(Vec::new()));
+		let overlapped = Arc::new(Mutex::new(false));
+		drop(kio::clock::sim::spawn({
+			let (leases, overlapped) = (leases.clone(), overlapped.clone());
+			async move {
+				while let Some(admission) = admissions.next().await {
+					let mut leases = leases.lock().unwrap();
+					if let Some(first) = leases.first()
+						&& !admission.attached()
+					{
+						*overlapped.lock().unwrap() = first.closed().now_or_never().is_none();
+					}
+					let all = moq_net::Prefixes::all();
+					let mut grant = moq_auth::Grant::new(all.clone(), all);
+					grant.link = Some(moq_auth::Link::Peer);
+					let (producer, consumer) = moq_auth::lease::Producer::new(grant);
+					leases.push(producer);
+					admission.grant(consumer);
+				}
+			}
+		}));
+		let _accepted = net.relay("b", &b, &auth, &crate::shutdown::Observer::disabled());
+
+		let mut connect = moq_tokio::connect::Config::default();
+		connect.version = vec![version.parse().unwrap()];
+		let a = spawn(net.options("a", &[])).with_connect(connect, Default::default());
+		let target = DialTarget::parse(&format!("{}?cost=1", net.url("b"))).unwrap();
+		let own = tokio::sync::watch::Sender::new(Some("t".to_string()));
+		let cost = tokio::sync::watch::Sender::new(Some(1));
+		let credential = Credential::new(&target, own.subscribe(), &no_token()).with_cost(cost.subscribe());
+		let dial = a.shared.nodes.dial(&target.key);
+		drop(kio::clock::sim::spawn(
+			a.clone().supervise_remote(credential, target, dial),
+		));
+
+		kio::clock::sleep(Duration::from_secs(5)).await;
+		cost.send_replace(Some(100));
+		kio::clock::sleep(Duration::from_secs(60)).await;
+
+		let first = leases.lock().unwrap().remove(0);
+		let ended = first.closed().now_or_never().is_some();
+		let overlapped = *overlapped.lock().unwrap();
+		(net.accepted("b"), ended, overlapped)
+	}
+
+	/// conservation.tv: a re-priced link is replaced make-before-break: one more session, admitted while the first
+	/// still serves, which drains once its successor does.
+	#[cfg(feature = "test-support")]
+	#[test]
+	fn a_cost_change_replaces_the_session_once_its_successor_serves() {
+		let (accepted, ended, overlapped) = run_sim(|| reprice_over("moq-lite-07"));
+		assert_eq!(accepted, 2, "one replacement session");
+		assert!(overlapped, "the first session served while its successor was admitted");
+		assert!(ended, "the old session drained");
 	}
 
 	/// lite-07 renews a rotated peer token in band: one session, which the peer
