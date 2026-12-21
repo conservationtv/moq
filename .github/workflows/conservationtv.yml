@@ -8,7 +8,7 @@ name: conservationtv
 # Every push to the `conservationtv` branch is built and checked. A tag `vX.Y.Z-ctv.N`, the moq-cli crate's version,
 # builds it for every platform an agent runs on and publishes a GitHub release: a tarball per platform (a zip on
 # Windows) with `moq` (`moq.exe`) at its top level, and their SHA-256 sums for the agent's manifest
-# (conservationtv/conservationtv, apps/agent/core/src/binaries/moq.ts).
+# (conservationtv/conservationtv, apps/agent/rust/core/src/binaries/manifests.rs).
 on:
   push:
     branches: [conservationtv]
@@ -125,7 +125,7 @@ jobs:
           cd dist
           sha256sum moq-* > SHA256SUMS
           {
-            echo "moq ${GITHUB_REF_NAME#v}, for conservationtv/conservationtv apps/agent/core/src/binaries/moq.ts:"
+            echo "moq ${GITHUB_REF_NAME#v}, for conservationtv/conservationtv apps/agent/rust/core/src/binaries/manifests.rs:"
             echo
             echo '```'
             cat SHA256SUMS
