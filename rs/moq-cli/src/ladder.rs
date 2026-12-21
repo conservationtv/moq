@@ -11,9 +11,9 @@
 //!   (the agent's MediaMTX serves each), named for the shorter side the flag gives and published
 //!   without its sound. Every size is pulled for as long as the camera's own picture is: a relay
 //!   pulls a track from this process only while someone watches it, so the uplink carries a size
-//!   only while it is watched. On-demand pulling (only while a reader asks) is not built: the
-//!   catalog cannot hold a size's entry while no session publishes it (`catalog::Producer::acquire`
-//!   refuses a name the catalog already lists).
+//!   only while it is watched, but its RTSP session stays open. The catalog cannot hold a size's
+//!   entry while no session publishes it (`catalog::Producer::acquire` refuses a name the catalog
+//!   already lists), so every session shares the run's catalog for the whole run.
 //!
 //! Every session shares the run's catalog, whose clock is fixed before any of them, so each picture
 //! lands on one clock and the catalog's `sync.clock` holds for all of them. The sizes start once the
@@ -25,6 +25,12 @@
 //! upstream's `import rtsp` does after each session. A size that fails before it is listed is tried
 //! again with backoff; one that was listed and ends is not, for the rest of the run, since a track
 //! name carries one content: it is back on the next run.
+//!
+//! `--on-demand` publishes the same broadcast from sessions opened only while a reader wants a track
+//! they carry, the camera's own session included, with or without `--camera-size`: each session is
+//! pulled into a private broadcast and copied into tracks the announced broadcast serves on request,
+//! whose catalog entries it holds itself. See [`on_demand`](crate::on_demand). Everything above
+//! describes the default, which `--on-demand` leaves as it is.
 
 use std::time::Duration;
 
@@ -36,9 +42,9 @@ use url::Url;
 use crate::moq::{ImportTarget, notify_ready};
 
 /// The first reconnect delay, and the one a run that published resets to.
-const BACKOFF_INITIAL: Duration = Duration::from_secs(1);
+pub(crate) const BACKOFF_INITIAL: Duration = Duration::from_secs(1);
 /// The longest reconnect delay.
-const BACKOFF_MAX: Duration = Duration::from_secs(30);
+pub(crate) const BACKOFF_MAX: Duration = Duration::from_secs(30);
 
 /// The main picture's name when the camera's SDP says no size.
 const MAIN_FALLBACK: &str = "video/source";
@@ -98,7 +104,8 @@ impl std::str::FromStr for CameraSize {
 
 /// Pull `url`, the camera's own picture and sound, and each of `sizes`, into the Origin as
 /// `target.name` until a fatal error, reconnecting with backoff as upstream's `import rtsp` does.
-pub async fn import(target: ImportTarget, url: Url, sizes: Vec<CameraSize>) -> anyhow::Result<()> {
+/// With `on_demand`, each is pulled only while a reader wants it: see [`on_demand`](crate::on_demand).
+pub async fn import(target: ImportTarget, url: Url, sizes: Vec<CameraSize>, on_demand: bool) -> anyhow::Result<()> {
 	let mut tracks = moq_rtsp::Tracks::default();
 	tracks.video = moq_rtsp::VideoName::ShortSide(MAIN_FALLBACK.to_string());
 	tracks.audio = Some(MAIN_AUDIO.to_string());
@@ -124,13 +131,21 @@ pub async fn import(target: ImportTarget, url: Url, sizes: Vec<CameraSize>) -> a
 		.iter()
 		.map(|size| format!("{}@{}", size.name(), size.bitrate))
 		.collect();
-	tracing::info!(%url, name = %target.name, sizes = ?names, "RTSP client pulling, with the camera's sizes");
+	if on_demand {
+		tracing::info!(%url, name = %target.name, sizes = ?names, "RTSP client pulling on demand, with the camera's sizes");
+	} else {
+		tracing::info!(%url, name = %target.name, sizes = ?names, "RTSP client pulling, with the camera's sizes");
+	}
 	notify_ready();
 
 	let mut backoff = BACKOFF_INITIAL;
 	loop {
 		let mut published = false;
-		let result = run(&target, &main, &pulled, &mut published).await;
+		let result = if on_demand {
+			crate::on_demand::run(&target, &main, &pulled, &mut published).await
+		} else {
+			run(&target, &main, &pulled, &mut published).await
+		};
 		if published {
 			backoff = BACKOFF_INITIAL;
 		}
@@ -150,14 +165,14 @@ pub async fn import(target: ImportTarget, url: Url, sizes: Vec<CameraSize>) -> a
 }
 
 /// A camera size's session.
-struct Size {
-	name: String,
-	client: moq_rtsp::Client,
+pub(crate) struct Size {
+	pub(crate) name: String,
+	pub(crate) client: moq_rtsp::Client,
 }
 
 /// Why a run failed: its main RTSP session, or something local such as an invalid broadcast name,
 /// which a redial cannot fix.
-enum Failure {
+pub(crate) enum Failure {
 	Session(moq_rtsp::Error),
 	Local(anyhow::Error),
 }

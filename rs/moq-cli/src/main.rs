@@ -15,6 +15,7 @@ mod fetch;
 mod hls;
 mod ladder;
 mod moq;
+mod on_demand;
 mod play;
 mod publish;
 mod repair;
@@ -907,9 +908,15 @@ fn spawn_import(
 					tasks.spawn(srt::connect_import(target(name), url, srt.latency.into(), program));
 				}
 			}
-			// conservation.tv: the camera's own sizes beside its picture, when any is given.
-			ImportSource::Rtsp(rtsp) if !rtsp.camera_size.is_empty() => {
-				tasks.spawn(ladder::import(target(name), rtsp.connect, rtsp.camera_size));
+			// conservation.tv: the camera's own sizes beside its picture, when any is given, or its
+			// sessions opened on demand.
+			ImportSource::Rtsp(rtsp) if !rtsp.camera_size.is_empty() || rtsp.on_demand => {
+				tasks.spawn(ladder::import(
+					target(name),
+					rtsp.connect,
+					rtsp.camera_size,
+					rtsp.on_demand,
+				));
 			}
 			ImportSource::Rtsp(rtsp) => {
 				tasks.spawn(rtsp::connect_import(target(name), rtsp.connect));

@@ -185,11 +185,45 @@ moq --relays-socket P --status-socket P --broadcast cam.hang import rtsp --conne
   size that cannot be pulled is retried with backoff; one that was listed and then lost stays lost until the main
   session restarts. A jump in the main session's timeline restarts the whole broadcast, sizes included.
 
-On-demand sizes (pulled only while someone reads them) were tried first and not shipped:
-`catalog::Producer::acquire` refuses a name the catalog already lists (`Duplicate`), so a size could not be listed
-before it is pulled, and a track name re-created after it stops would restart at group 0. Every size is pulled for as
-long as the main one. The naming is `moq_rtsp::Tracks` / `moq_rtsp::VideoName` in `rs/moq-rtsp/src/client.rs`; the
-pairing is `rs/moq-cli/src/ladder.rs`.
+Without `--on-demand` every size is pulled for as long as the main one: `catalog::Producer::acquire` refuses a name
+the catalog already lists (`Duplicate`), so sessions sharing one catalog cannot list a size before it is pulled. The
+naming is `moq_rtsp::Tracks` / `moq_rtsp::VideoName` in `rs/moq-rtsp/src/client.rs`; the pairing is
+`rs/moq-cli/src/ladder.rs`.
+
+### `import rtsp --on-demand`: RTSP sessions only while watched
+
+```
+moq --relays-socket P --status-socket P --broadcast cam.hang import rtsp --connect rtsp://cam/main \
+  --camera-size 640x360@600000=rtsp://cam/sub --on-demand
+```
+
+The same broadcast as `--camera-size` publishes (same names, one catalog, one `sync.clock`), with or without a size,
+but an RTSP session is open only while a reader wants a track it carries. With nobody watching, the broadcast stays
+announced, the catalog lists every rendition, and no RTSP session is open. Off by default; without the flag nothing
+changes.
+
+- Each session is pulled into a private broadcast, never announced, whose catalog runs on the run's clock, so
+  `moq_rtsp::Client::pull` and the codec importers are used as they are. The announced catalog holds a copy of each
+  session's entries, written raw, which outlive the session.
+- The announced broadcast serves its media tracks through `broadcast::Requests`. A request for a listed track is
+  accepted at once and opens its session; the session's groups are copied into the track under their own starts.
+  Once nobody has wanted the track for 5 s (`LINGER`) it is dropped unfinished, so the next reader asks again, and a
+  session none of whose tracks is served closes. The main session carries the picture and `audio/source`, so it is
+  open while either is wanted.
+- At the start of a run each session is pulled once until its catalog lists its tracks (the main picture's name and
+  codec come from the camera), then closed unless someone already reads it. The broadcast is announced once the main
+  picture and sound are listed; the sizes are listed after it.
+- A re-pulled session must list the pictures it listed before (same names, codec, size, sound); what a session
+  measures (bitrate, frame rate, jitter, delay) is kept from the last session until the new one measures it. Anything
+  else ends the run, and the next one publishes under a fresh identity.
+- A session that fails, ends, or whose timeline jumps while wanted is pulled again with backoff into the same tracks:
+  a new session lands on the run's clock by wall time, and a group at or before the last one copied is not copied
+  again. So the broadcast stays announced while the camera is unreachable, unlike the default, where the run ends
+  with the main session. A final error on the main session is still fatal.
+- `catalog::Producer::count` (in `rs/moq-mux/src/catalog/producer.rs`) counts the copied frames, so `--report` covers
+  them; the uplink allocator (`with_bandwidth`) is not claimed on.
+
+The code is `rs/moq-cli/src/on_demand.rs`.
 
 ### `export rtmp --delay-from capture`: cameras in step
 

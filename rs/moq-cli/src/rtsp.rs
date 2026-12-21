@@ -31,6 +31,14 @@ pub struct ImportArgs {
 		help_heading = "conservation.tv"
 	)]
 	pub camera_size: Vec<crate::ladder::CameraSize>,
+
+	/// conservation.tv: open an RTSP session only while a reader wants a track it carries, and close it a few seconds
+	/// after the last one leaves: the camera's own session while its picture or its sound is wanted, each
+	/// `--camera-size` while its picture is. The broadcast stays announced and its catalog keeps listing every
+	/// rendition; each session is pulled once at the start to list it. Names the tracks as `--camera-size` does, with
+	/// or without one.
+	#[usage(long = "on-demand", help_heading = "conservation.tv")]
+	pub on_demand: bool,
 }
 
 /// Pull `url` into the Origin as `target.name` until a fatal error, reconnecting with backoff.

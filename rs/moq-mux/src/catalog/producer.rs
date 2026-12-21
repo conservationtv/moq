@@ -1215,6 +1215,13 @@ impl<E: CatalogExt> Producer<E> {
 		self.sent.track(name)
 	}
 
+	/// conservation.tv: count one frame of `bytes` payload written to the track under catalog key
+	/// `name`, a keyframe or not, for a publisher that writes a listed track's groups by hand, such
+	/// as copies of another broadcast's, so [`stats`](Self::stats) covers it.
+	pub fn count(&self, name: &str, bytes: usize, keyframe: bool) {
+		self.sent(name).add(1, bytes, u64::from(keyframe));
+	}
+
 	/// What each media track minted under this catalog has written, keyed by its catalog key: the
 	/// rendition ID, or the track name for a passthrough or verbatim `mpegts` track.
 	///
@@ -1955,6 +1962,18 @@ mod test {
 		assert!(value.get("stats").is_none());
 		assert!(value.get("echo").is_none());
 		assert!(!value["tracks"].as_array().unwrap().is_empty());
+	}
+
+	/// conservation.tv: frames a publisher counts by hand are reported under their catalog key.
+	#[test]
+	fn frames_counted_by_hand_are_reported() {
+		let mut broadcast = moq_net::broadcast::Info::default().produce();
+		let catalog = Producer::<()>::new(&mut broadcast, Config::default()).unwrap();
+		catalog.count("video/720p", 100, true);
+		catalog.count("video/720p", 20, false);
+		let stats = catalog.stats();
+		let sent = &stats["video/720p"];
+		assert_eq!((sent.frames, sent.bytes, sent.keyframes), (2, 120, 1));
 	}
 
 	#[tokio::test(start_paused = true)]
