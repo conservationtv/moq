@@ -213,6 +213,12 @@ changes.
 - At the start of a run each session is pulled once until its catalog lists its tracks (the main picture's name and
   codec come from the camera), then closed unless someone already reads it. The broadcast is announced once the main
   picture and sound are listed; the sizes are listed after it.
+- With `--descriptions-socket` (`MOQ_DESCRIPTIONS_SOCKET`), the agent says what each source would send, and a session it
+  describes is listed without that first pull: nothing is opened until somebody watches. The socket is agent → CLI like
+  `--relays-socket`; a line is an object of each source's codecs and their decoder configuration, keyed by the URL it was
+  given on the command line, and is no protocol's own (`rs/moq-cli/src/describe.rs` says the form). A source not in it is
+  waited for; `null` is pulled once, as without the socket. A session that sends other than it was described to ends the
+  run, and that description is not believed again, so the next run pulls it once.
 - A re-pulled session must list the pictures it listed before (same names, codec, size, sound); what a session
   measures (bitrate, frame rate, jitter, delay) is kept from the last session until the new one measures it. Anything
   else ends the run, and the next one publishes under a fresh identity.

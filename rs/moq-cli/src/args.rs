@@ -367,6 +367,21 @@ impl Invocation {
 			{
 				anyhow::bail!("--linger keeps a cleanly ended broadcast up, but {reason}");
 			}
+			// conservation.tv: only an on-demand import lists its sources before pulling them.
+			if let Command::Import(import) = command
+				&& let ImportSource::Rtsp(rtsp) = &import.source
+				&& rtsp.descriptions_socket.is_some()
+			{
+				anyhow::ensure!(
+					rtsp.on_demand,
+					"--descriptions-socket lists sources that are not pulled yet: use --on-demand"
+				);
+				anyhow::ensure!(
+					self.moq.sockets.secret().is_some(),
+					"{} is required by --descriptions-socket",
+					crate::socket::SECRET_VAR
+				);
+			}
 			let Command::Export(export) = command else {
 				continue;
 			};

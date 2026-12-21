@@ -30,9 +30,10 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v5
-      # libclang for any binding still generated at build time by bindgen; NASM for aws-lc-rs and OpenH264.
+      # libclang for any binding still generated at build time by bindgen; NASM for aws-lc-rs and OpenH264; ffmpeg, which
+      # moq-mux's tests make and probe media with.
       - name: Install build dependencies
-        run: sudo apt-get update && sudo apt-get install -y libclang-dev nasm
+        run: sudo apt-get update && sudo apt-get install -y libclang-dev nasm ffmpeg
       # The toolchain is rust-toolchain.toml's, which rustup installs on first use.
       - name: Format
         run: cargo fmt -p moq-cli -p moq-mux -p moq-rtmp -p moq-rtsp -p moq-relay --check

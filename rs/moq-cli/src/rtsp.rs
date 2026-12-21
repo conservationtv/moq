@@ -39,6 +39,17 @@ pub struct ImportArgs {
 	/// or without one.
 	#[usage(long = "on-demand", help_heading = "conservation.tv")]
 	pub on_demand: bool,
+
+	/// conservation.tv: list each `--on-demand` source by what the agent says on this socket it would send, instead of
+	/// pulling it once at the start: a JSON object of each source's codecs and their configuration, by its URL. A
+	/// source the agent says it cannot describe is still pulled once.
+	#[usage(
+		long = "descriptions-socket",
+		env = "MOQ_DESCRIPTIONS_SOCKET",
+		value_name = "PATH",
+		help_heading = "conservation.tv"
+	)]
+	pub descriptions_socket: Option<std::path::PathBuf>,
 }
 
 /// Pull `url` into the Origin as `target.name` until a fatal error, reconnecting with backoff.

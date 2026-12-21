@@ -47,9 +47,9 @@ pub(crate) const BACKOFF_INITIAL: Duration = Duration::from_secs(1);
 pub(crate) const BACKOFF_MAX: Duration = Duration::from_secs(30);
 
 /// The main picture's name when the camera's SDP says no size.
-const MAIN_FALLBACK: &str = "video/source";
+pub(crate) const MAIN_FALLBACK: &str = "video/source";
 /// The main session's sound.
-const MAIN_AUDIO: &str = "audio/source";
+pub(crate) const MAIN_AUDIO: &str = "audio/source";
 
 /// A smaller picture the camera encodes itself: its size, the bitrate it is held to, and where it is
 /// pulled from over RTSP. Written `WIDTHxHEIGHT@BITRATE=URL`.
@@ -105,13 +105,24 @@ impl std::str::FromStr for CameraSize {
 /// Pull `url`, the camera's own picture and sound, and each of `sizes`, into the Origin as
 /// `target.name` until a fatal error, reconnecting with backoff as upstream's `import rtsp` does.
 /// With `on_demand`, each is pulled only while a reader wants it: see [`on_demand`](crate::on_demand).
-pub async fn import(target: ImportTarget, url: Url, sizes: Vec<CameraSize>, on_demand: bool) -> anyhow::Result<()> {
+/// Its sources are listed by `descriptions` where there are any, and otherwise by pulling each once.
+pub async fn import(
+	target: ImportTarget,
+	url: Url,
+	sizes: Vec<CameraSize>,
+	on_demand: bool,
+	descriptions: Option<crate::describe::Descriptions>,
+) -> anyhow::Result<()> {
 	let mut tracks = moq_rtsp::Tracks::default();
 	tracks.video = moq_rtsp::VideoName::ShortSide(MAIN_FALLBACK.to_string());
 	tracks.audio = Some(MAIN_AUDIO.to_string());
 	let mut config = moq_rtsp::Config::default();
 	config.tracks = tracks;
-	let main = moq_rtsp::Client::new(url.clone(), config)?;
+	let main = Size {
+		name: MAIN_FALLBACK.to_string(),
+		url: url.clone(),
+		client: moq_rtsp::Client::new(url.clone(), config)?,
+	};
 
 	let mut pulled = Vec::with_capacity(sizes.len());
 	for size in &sizes {
@@ -122,6 +133,7 @@ pub async fn import(target: ImportTarget, url: Url, sizes: Vec<CameraSize>, on_d
 		config.tracks = tracks;
 		pulled.push(Size {
 			name: size.name(),
+			url: size.url.clone(),
 			client: moq_rtsp::Client::new(size.url.clone(), config)?,
 		});
 	}
@@ -142,9 +154,9 @@ pub async fn import(target: ImportTarget, url: Url, sizes: Vec<CameraSize>, on_d
 	loop {
 		let mut published = false;
 		let result = if on_demand {
-			crate::on_demand::run(&target, &main, &pulled, &mut published).await
+			crate::on_demand::run(&target, &main, &pulled, descriptions.as_ref(), &mut published).await
 		} else {
-			run(&target, &main, &pulled, &mut published).await
+			run(&target, &main.client, &pulled, &mut published).await
 		};
 		if published {
 			backoff = BACKOFF_INITIAL;
@@ -164,9 +176,11 @@ pub async fn import(target: ImportTarget, url: Url, sizes: Vec<CameraSize>, on_d
 	}
 }
 
-/// A camera size's session.
+/// A camera size's session, or the camera's own, whose `name` is the one it has while its size is not known.
 pub(crate) struct Size {
 	pub(crate) name: String,
+	/// Where it is pulled from, as this process was given it.
+	pub(crate) url: Url,
 	pub(crate) client: moq_rtsp::Client,
 }
 

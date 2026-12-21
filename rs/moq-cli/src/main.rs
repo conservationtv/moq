@@ -9,6 +9,7 @@ mod archive;
 mod args;
 mod auth;
 mod complete;
+mod describe;
 #[cfg(feature = "capture")]
 mod devices;
 mod fetch;
@@ -732,7 +733,15 @@ fn spawn_stages(
 						ingest.report = Some(reports);
 					}
 				}
-				if let Some(mut publish) = spawn_import(origin, import, name, identity.clone(), ingest, tasks)? {
+				if let Some(mut publish) = spawn_import(
+					origin,
+					import,
+					name,
+					identity.clone(),
+					ingest,
+					moq.sockets.secret(),
+					tasks,
+				)? {
 					// Before `run` declares a track, so the `stats` and `echo` sections ride the
 					// first catalog.
 					if report {
@@ -844,6 +853,7 @@ fn spawn_import(
 	name: String,
 	identity: moq_net::Identity,
 	mut ingest: moq_mux::Ingest,
+	secret: Option<socket::Secret>,
 	tasks: &mut JoinSet<anyhow::Result<()>>,
 ) -> anyhow::Result<Option<Publish>> {
 	if let ImportSource::Webrtc(webrtc) | ImportSource::Rtc(webrtc) = &import.source
@@ -911,11 +921,15 @@ fn spawn_import(
 			// conservation.tv: the camera's own sizes beside its picture, when any is given, or its
 			// sessions opened on demand.
 			ImportSource::Rtsp(rtsp) if !rtsp.camera_size.is_empty() || rtsp.on_demand => {
+				// What each source would send, from the agent's socket.
+				let descriptions = rtsp.descriptions_socket.zip(secret);
+				let descriptions = descriptions.map(|(path, secret)| socket::follow(path, secret));
 				tasks.spawn(ladder::import(
 					target(name),
 					rtsp.connect,
 					rtsp.camera_size,
 					rtsp.on_demand,
+					descriptions.map(describe::Descriptions::new),
 				));
 			}
 			ImportSource::Rtsp(rtsp) => {
