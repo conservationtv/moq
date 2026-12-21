@@ -463,7 +463,8 @@ impl<S: Stream> Export<S> {
 	/// read and drops none as late, but a stalled group is still skipped once a newer one is ready.
 	pub fn with_delay(mut self, delay: crate::container::Delay) -> Self {
 		self.delay = delay;
-		self.jitter = crate::jitter::Buffer::new(delay.min.unwrap_or_default());
+		// conservation.tv: nothing holds an RTMP receiver's clock to ours, so a stall never ends the push.
+		self.jitter = crate::jitter::Buffer::new(delay.min.unwrap_or_default()).resync();
 		self
 	}
 

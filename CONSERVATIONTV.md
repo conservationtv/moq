@@ -249,3 +249,11 @@ moq --relays-socket P --status-socket P --broadcast cam.hang \
   cameras send no B-frames.
 - `moq_rtmp::Push::delay_from` carries it; only the push (`--connect`) path. `--delay-from capture` with `--listen`,
   or with `--delay 0`, is refused at startup. `arrival` is the default and upstream's behaviour.
+
+### `export rtmp`: a stall never ends the push
+
+Counting from arrival, the jitter clock measures the source's rate against ours and fails the export once it is past
+the 30 ppm an MPEG-TS clock may follow. A path that stalls early in a run traces a line that reads as such a source, so
+a camera on time over a slow link ended its push every minute or so. An RTMP receiver holds no clock to ours, so the
+FLV export acquires its clock again instead (`jitter::Buffer::resync`), as it does where a timeline steps, and says so;
+frames go on in decode order. TS exports still fail there.

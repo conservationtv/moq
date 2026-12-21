@@ -69,6 +69,13 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 		}
 	}
 
+	/// conservation.tv: acquire the clock again where the source runs further off ours than it may
+	/// follow, rather than fail: for an output whose own clock no standard holds to that limit.
+	pub fn resync(mut self) -> Self {
+		self.active.resync = true;
+		self
+	}
+
 	#[cfg(test)]
 	pub fn replay(mut self) -> Self {
 		self.active = self.active.replay();
@@ -109,6 +116,7 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 		debug_assert!(self.handoff.is_none());
 		let mut engine = Engine::new(self.active.delay);
 		engine.replay = self.active.replay;
+		engine.resync = self.active.resync;
 		engine.max_bytes = self.active.max_bytes;
 		// conservation.tv: a replacement is due a delay after capture too.
 		engine.wall = self.active.wall;
@@ -645,6 +653,9 @@ pub(crate) struct Engine<K, T> {
 	/// Anchor each clock on the first frame rather than acquire it: a test exporting a
 	/// broadcast it wrote whole, every frame of which arrives at once.
 	replay: bool,
+	/// conservation.tv: whether a source past [`MAX_DRIFT`] has its clock acquired again rather
+	/// than fail [`Buffer::push`] ([`Buffer::resync`]).
+	resync: bool,
 	/// The clock every frame is pushed under.
 	clock: Option<Clock>,
 	/// The generation before it, for a track the restart has not reached yet, until the
@@ -921,6 +932,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		Self {
 			delay,
 			replay: false,
+			resync: false,
 			clock: None,
 			previous: None,
 			acquire: None,
@@ -1026,7 +1038,21 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		}
 		let shed = deadline.zip(self.shed).is_some_and(|(deadline, shed)| deadline < shed);
 		if self.released.is_some() && !self.delay.is_zero() && !shed && arrival.deadline_floor.is_none() {
-			self.steer(&key, deadline, &arrival)?;
+			match self.steer(&key, deadline, &arrival) {
+				Ok(()) => {}
+				// conservation.tv: a stall early in a run traces a line the rate is read from, so a
+				// source on time looks far off. The frame opens a new generation, as one that steps
+				// its timeline does, whose clock starts measuring afresh.
+				Err(Error::Drift { ppm, .. }) if self.resync => {
+					tracing::warn!(
+						ppm,
+						"the source's clock runs past what ours may follow; acquiring it again"
+					);
+					self.hold(key, arrival);
+					return Ok(Push::Queued);
+				}
+				Err(err) => return Err(err),
+			}
 		}
 		Ok(self.queue(key, arrival, clock.generation, deadline, false))
 	}
@@ -3302,6 +3328,44 @@ mod tests {
 				"{ppm} ppm: failed {} s off the delay",
 				run.off
 			);
+		}
+	}
+
+	/// conservation.tv: resyncing, such a source has its clock acquired again each time instead, and
+	/// so does one on time whose path slows by steps early on, which reads as one. Its frames keep
+	/// going out, a generation at a time, to the end.
+	#[tokio::test(start_paused = true)]
+	async fn a_resyncing_buffer_outlives_the_drift_limit() {
+		let slowing = |sent: f64| sent + 0.09 * (sent / 2.0).floor().min(4.0);
+		let fast = |sent: f64| sent * (1.0 - 5_000e-6);
+		let slow = |sent: f64| sent * (1.0 + 5_000e-6);
+		let paths: [(&str, &dyn Fn(f64) -> f64); 3] = [("slowing", &slowing), ("fast", &fast), ("slow", &slow)];
+		for (case, path) in paths {
+			for resync in [false, true] {
+				let start = kio::clock::now();
+				let clock = kio::clock::Deadlines::new(start);
+				let _entered = clock.enter();
+				let mut buffer = Buffer::new(Duration::from_millis(300));
+				if resync {
+					buffer = buffer.resync();
+				}
+				let (mut out, mut failed) = (Vec::new(), false);
+				for k in 0..1_200u64 {
+					let arrived = start.saturating_add(Duration::from_secs_f64(path(k as f64 / 10.0)));
+					clock.advance(arrived.max(clock.now()));
+					if buffer.push(1, arrival(arrived, k * 100, "v")).is_err() {
+						failed = true;
+						break;
+					}
+					out.extend(released(&mut buffer).into_iter().map(|(_, generation)| generation));
+				}
+				assert_eq!(failed, !resync, "{case}, resync {resync}");
+				if resync {
+					assert!(out.is_sorted(), "{case}: a generation went out after the next");
+					assert!(out.last() > Some(&0), "{case}: the clock was never acquired again");
+					assert!(out.len() > 1_100, "{case}: {} of 1200 went out", out.len());
+				}
+			}
 		}
 	}
 
