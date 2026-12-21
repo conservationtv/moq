@@ -1481,6 +1481,12 @@ fn choose_video(
 				) && !skip.contains(*name)
 		})
 		.collect();
+	// Only among the highest preference it can carry: a lower one is not to be taken unasked.
+	let preferred = carried.first().map(|(_, config)| config.preference);
+	let carried: Vec<_> = carried
+		.into_iter()
+		.filter(|(_, config)| Some(config.preference) == preferred)
+		.collect();
 	let best = carried.first().map(|(name, _)| (*name).clone());
 	let Some(target) = target else {
 		return best;

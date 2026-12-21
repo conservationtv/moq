@@ -27,7 +27,8 @@ concurrency:
 jobs:
   check:
     if: github.ref_type != 'tag' && github.event_name != 'workflow_dispatch'
-    runs-on: ubuntu-22.04
+    # The builds keep an older one, for its glibc; moq-mux's tests want an ffmpeg newer than it has.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
       # libclang for any binding still generated at build time by bindgen; NASM for aws-lc-rs and OpenH264; ffmpeg, which

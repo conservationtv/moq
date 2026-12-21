@@ -453,7 +453,8 @@ impl Run<'_> {
 		let list = || {
 			let mut catalog = Catalog::default();
 			let mut infos = BTreeMap::new();
-			if let Some(video) = description.video()? {
+			if let Some(mut video) = description.video()? {
+				video.preference = session.source.preference;
 				let name = match (session.main, video.coded_width, video.coded_height) {
 					(true, Some(width), Some(height)) if width > 0 && height > 0 => {
 						format!("video/{}p", width.min(height))
@@ -881,6 +882,7 @@ mod tests {
 			name: "video/source".to_string(),
 			url: main.url(),
 			client: client(&main, tracks),
+			preference: 0,
 		};
 		let mut tracks = moq_rtsp::Tracks::default();
 		tracks.video = moq_rtsp::VideoName::Named("video/90p".to_string());
@@ -889,6 +891,7 @@ mod tests {
 			name: "video/90p".to_string(),
 			url: size.url(),
 			client: client(&size, tracks),
+			preference: 0,
 		}];
 		let run = tokio::spawn(async move {
 			let mut published = false;
@@ -999,6 +1002,7 @@ mod tests {
 			name: "video/source".to_string(),
 			url: main.url(),
 			client: client(&main, tracks),
+			preference: 0,
 		};
 		let described = |level: u8| -> crate::describe::Sources {
 			let mut sps = fake::H264_SPS.to_vec();

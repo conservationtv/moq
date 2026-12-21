@@ -2456,6 +2456,18 @@ fn the_size_drawn_picks_the_smallest_rendition_that_covers_it() {
 		Some("720"),
 		"one given up on is passed over"
 	);
+	let mut catalog = catalog.clone();
+	let mut preview = catalog.video.renditions["360"].clone();
+	preview.preference = -1;
+	preview.coded_width = Some(320);
+	preview.coded_height = Some(180);
+	catalog.video.renditions.insert("preview".to_string(), preview);
+	let small = Some(super::VideoTarget { width: 1, height: 1 });
+	assert_eq!(
+		super::export::choose_unfixed(&catalog, small, &Default::default()).as_deref(),
+		Some("360"),
+		"one less preferred is never taken for its size"
+	);
 }
 
 /// conservation.tv: a size drawn set before the header binds the rendition that suits it.

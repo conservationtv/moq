@@ -181,6 +181,9 @@ moq --relays-socket P --status-socket P --broadcast cam.hang import rtsp --conne
   or `video/source` when the SDP gives no size. Its sound is `audio/source`.
 - Each `--camera-size WxH@BITRATE=rtsp://…` is its own RTSP session, muted (its AAC is never SETUP), published as
   `video/<min(W,H)>p` in the main session's catalog under the same `sync.clock`.
+- `--camera-preview WxH@BITRATE=rtsp://…` is one more, for previews alone: `video/preview`, at preference -1 where the
+  rest are 0. A player choosing by size or bitrate chooses among the highest preference, and so does `export rtmp`
+  following the size drawn, so only a reader naming it gets it. It may be H.265, and of a size another picture has.
 - A size is pulled once the main session has published its catalog and for as long as the main session runs. A
   size that cannot be pulled is retried with backoff; one that was listed and then lost stays lost until the main
   session restarts. A jump in the main session's timeline restarts the whole broadcast, sizes included.

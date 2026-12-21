@@ -122,6 +122,8 @@ pub struct Tracks {
 	/// Publish no sound, never asking for it: for a second picture of a camera whose sound another
 	/// session carries.
 	pub mute: bool,
+	/// The video track's [`preference`](hang::catalog::VideoConfig::preference) in the catalog.
+	pub preference: i32,
 }
 
 /// conservation.tv: what a session's video track is called.
@@ -329,19 +331,24 @@ impl Client {
 					};
 					self.tracks.video.resolve(dimensions)
 				};
+				let video_hint = || {
+					let mut hint = moq_mux::catalog::VideoHint::default();
+					hint.preference = self.tracks.preference;
+					hint
+				};
 				let track = match kind {
 					Kind::H264 => {
 						let track = named(video_name(), ".avc3", catalog.track_info(hang::catalog::PRIORITY.video))?;
 						Track::Video(Box::new(Video::H264 {
 							split: h264::Split::new(),
-							import: h264::Import::new(track, reserved.clone(), Default::default())?,
+							import: h264::Import::new(track, reserved.clone(), video_hint())?,
 						}))
 					}
 					Kind::H265 => {
 						let track = named(video_name(), ".hev1", catalog.track_info(hang::catalog::PRIORITY.video))?;
 						Track::Video(Box::new(Video::H265 {
 							split: h265::Split::new(),
-							import: h265::Import::new(track, reserved.clone(), Default::default())?,
+							import: h265::Import::new(track, reserved.clone(), video_hint())?,
 						}))
 					}
 					Kind::Aac => {
@@ -1336,7 +1343,7 @@ mod tests {
 		let tracks = Tracks {
 			video: VideoName::ShortSide("video/source".to_string()),
 			audio: Some("audio/source".to_string()),
-			mute: false,
+			..Tracks::default()
 		};
 		let snapshot = pull_named(vec![Media::H264 { sprop: true }, Media::Aac], tracks, 1, 1).await;
 		assert!(snapshot.video.renditions.contains_key("video/240p"), "{snapshot:?}");

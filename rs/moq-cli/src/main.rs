@@ -920,7 +920,9 @@ fn spawn_import(
 			}
 			// conservation.tv: the camera's own sizes beside its picture, when any is given, or its
 			// sessions opened on demand.
-			ImportSource::Rtsp(rtsp) if !rtsp.camera_size.is_empty() || rtsp.on_demand => {
+			ImportSource::Rtsp(rtsp)
+				if !rtsp.camera_size.is_empty() || rtsp.camera_preview.is_some() || rtsp.on_demand =>
+			{
 				// What each source would send, from the agent's socket.
 				let descriptions = rtsp.descriptions_socket.zip(secret);
 				let descriptions = descriptions.map(|(path, secret)| socket::follow(path, secret));
@@ -928,6 +930,7 @@ fn spawn_import(
 					target(name),
 					rtsp.connect,
 					rtsp.camera_size,
+					rtsp.camera_preview,
 					rtsp.on_demand,
 					descriptions.map(describe::Descriptions::new),
 				));

@@ -51,6 +51,11 @@ pub(crate) const MAIN_FALLBACK: &str = "video/source";
 /// The main session's sound.
 pub(crate) const MAIN_AUDIO: &str = "audio/source";
 
+/// The name of a `--camera-preview`.
+const PREVIEW: &str = "video/preview";
+/// Its preference: below every other picture's, so a reader takes it only by its name.
+const PREVIEW_PREFERENCE: i32 = -1;
+
 /// A smaller picture the camera encodes itself: its size, the bitrate it is held to, and where it is
 /// pulled from over RTSP. Written `WIDTHxHEIGHT@BITRATE=URL`.
 #[derive(Clone, Debug)]
@@ -104,12 +109,14 @@ impl std::str::FromStr for CameraSize {
 
 /// Pull `url`, the camera's own picture and sound, and each of `sizes`, into the Origin as
 /// `target.name` until a fatal error, reconnecting with backoff as upstream's `import rtsp` does.
+/// `preview` is another such picture, listed as [`PREVIEW`] for whoever asks for it by name.
 /// With `on_demand`, each is pulled only while a reader wants it: see [`on_demand`](crate::on_demand).
 /// Its sources are listed by `descriptions` where there are any, and otherwise by pulling each once.
 pub async fn import(
 	target: ImportTarget,
 	url: Url,
 	sizes: Vec<CameraSize>,
+	preview: Option<CameraSize>,
 	on_demand: bool,
 	descriptions: Option<crate::describe::Descriptions>,
 ) -> anyhow::Result<()> {
@@ -122,26 +129,32 @@ pub async fn import(
 		name: MAIN_FALLBACK.to_string(),
 		url: url.clone(),
 		client: moq_rtsp::Client::new(url.clone(), config)?,
+		preference: 0,
 	};
 
+	let sizes = sizes.into_iter().map(|size| (size.name(), 0, size));
+	let preview = preview.map(|size| (PREVIEW.to_string(), PREVIEW_PREFERENCE, size));
+	let sizes: Vec<_> = sizes.chain(preview).collect();
 	let mut pulled = Vec::with_capacity(sizes.len());
-	for size in &sizes {
+	for (name, preference, size) in &sizes {
 		let mut tracks = moq_rtsp::Tracks::default();
-		tracks.video = moq_rtsp::VideoName::Named(size.name());
+		tracks.video = moq_rtsp::VideoName::Named(name.clone());
 		tracks.mute = true;
+		tracks.preference = *preference;
 		let mut config = moq_rtsp::Config::default();
 		config.tracks = tracks;
 		pulled.push(Size {
-			name: size.name(),
+			name: name.clone(),
 			url: size.url.clone(),
 			client: moq_rtsp::Client::new(size.url.clone(), config)?,
+			preference: *preference,
 		});
 	}
 
 	let url = RedactedUrl::new(&url);
 	let names: Vec<String> = sizes
 		.iter()
-		.map(|size| format!("{}@{}", size.name(), size.bitrate))
+		.map(|(name, _, size)| format!("{name}@{}", size.bitrate))
 		.collect();
 	if on_demand {
 		tracing::info!(%url, name = %target.name, sizes = ?names, "RTSP client pulling on demand, with the camera's sizes");
@@ -182,6 +195,8 @@ pub(crate) struct Size {
 	/// Where it is pulled from, as this process was given it.
 	pub(crate) url: Url,
 	pub(crate) client: moq_rtsp::Client,
+	/// Its picture's preference in the catalog.
+	pub(crate) preference: i32,
 }
 
 /// Why a run failed: its main RTSP session, or something local such as an invalid broadcast name,

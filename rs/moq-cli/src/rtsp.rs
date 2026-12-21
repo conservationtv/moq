@@ -32,6 +32,16 @@ pub struct ImportArgs {
 	)]
 	pub camera_size: Vec<crate::ladder::CameraSize>,
 
+	/// conservation.tv: another picture the camera encodes itself, for previews: published as a `--camera-size` is, but
+	/// named `video/preview` and at a lower preference than the rest, so only a reader asking for it by name gets it. It
+	/// may be of a size another picture has.
+	#[usage(
+		long = "camera-preview",
+		value_name = "WIDTHxHEIGHT@BITRATE=URL",
+		help_heading = "conservation.tv"
+	)]
+	pub camera_preview: Option<crate::ladder::CameraSize>,
+
 	/// conservation.tv: open an RTSP session only while a reader wants a track it carries, and close it a few seconds
 	/// after the last one leaves: the camera's own session while its picture or its sound is wanted, each
 	/// `--camera-size` while its picture is. The broadcast stays announced and its catalog keeps listing every
