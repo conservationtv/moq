@@ -13,7 +13,7 @@ This is conservation.tv's fork of [moq-dev/moq](https://github.com/moq-dev/moq),
   `moq-cli-v0.22.2` (the same commit as `libmoq-v0.22.2`, `3b4a56f2d`), the generation of moq-relay 0.22.1, which the
   relays run unpatched. The 0.14 branch is kept at the tag `v0.14.20-ctv.2`.
 - Releases are tagged `v<moq-cli version>`, and that version is upstream's with `-ctv.N` appended, such as
-  `v0.22.2-ctv.2`. A tag builds the CLI for Linux (x86_64 and arm64, with VA-API and V4L2), macOS (arm64) and Windows
+  `v0.22.2-ctv.3`. A tag builds the CLI for Linux (x86_64 and arm64, with VA-API and V4L2), macOS (arm64) and Windows
   (x86_64), and publishes a release with `SHA256SUMS`. The sums go in the agent's manifest,
   `apps/agent/rust/core/src/binaries/manifests.rs` in conservationtv/conservationtv.
 - Every build is `--no-default-features --features transcode,openh264` (plus `vaapi,v4l2` on Linux). `openh264` is the
@@ -188,6 +188,34 @@ moq --relays-socket P --status-socket P --broadcast cam.hang import rtsp --conne
   size that cannot be pulled is retried with backoff; one that was listed and then lost stays lost until the main
   session restarts. A jump in the main session's timeline restarts the whole broadcast, sizes included.
 
+#### `--camera-audio`: the sound from a session of its own
+
+```
+moq … import rtsp --connect rtsp://cam/main --camera-size 640x360@600000=rtsp://cam/sub \
+  --camera-audio 'rtsp://cam/axis-media/media.amp?audio=1&video=0'
+```
+
+- `--camera-audio URL` is an RTSP session carrying only the camera's sound (on an Axis camera, the media URL with
+  `audio=1&video=0`, whose SDP has only an `m=audio` line). The sound is published from it as `audio/source`, and
+  the camera's own session is muted (`Tracks::mute`), so it carries only its picture. Names and catalog shape are
+  otherwise those above; on its own (no size, no `--on-demand`) it still names the tracks as `--camera-size` does.
+- The sound's session never asks for a picture (`Tracks::blind`, new in `moq-rtsp`): an SDP that also offers video
+  publishes the sound alone, and one with no sound at all cannot be published (`NoSupportedStream`, final).
+- Without `--on-demand` it is pulled from the start of the run, beside the main session, on the run's one clock. The
+  broadcast is announced once the catalog lists the main picture and `audio/source`, so the first catalog still has
+  both for `export rtmp`; but if the sound's session ends before it is listed, the broadcast is announced with the
+  picture alone rather than held for the sound, which is listed when a later attempt brings it (retried with
+  backoff, as a size is). Once listed it is a size: lost for the rest of the run if it ends, and a jump in its
+  timeline restarts the run. `ladder::first_listing` is the rule, for both modes.
+- With `--on-demand` it is a session of its own, leased only while `audio/source` is wanted, and the main session
+  only while its picture is: a reader of `video/360p` opens neither. It is listed with the main session, before the
+  announce, by the agent's description of its URL (one with only `audio`) or by pulling it once; the announce waits
+  for both, by the same rule. A final error on it leaves the sound unserved for the rest of the run, as on a size.
+- Sync: each session lands on the run's clock by wall time, and each stream is placed by its own RTCP sender report
+  (or its arrivals) whether or not it shares a session with the picture, so splitting the sound out changes nothing
+  where the camera reports. Without reports, the sound and the picture each trail capture by their own path's latency,
+  as before; what is new is that they are two RTSP connections, so a stall or a reconnect of one does not move the other.
+
 Without `--on-demand` every size is pulled for as long as the main one: `catalog::Producer::acquire` refuses a name
 the catalog already lists (`Duplicate`), so sessions sharing one catalog cannot list a size before it is pulled. The
 naming is `moq_rtsp::Tracks` / `moq_rtsp::VideoName` in `rs/moq-rtsp/src/client.rs`; the pairing is
@@ -212,10 +240,11 @@ changes.
   accepted at once and opens its session; the session's groups are copied into the track under their own starts.
   Once nobody has wanted the track for 5 s (`LINGER`) it is dropped unfinished, so the next reader asks again, and a
   session none of whose tracks is served closes. The main session carries the picture and `audio/source`, so it is
-  open while either is wanted.
+  open while either is wanted, unless `--camera-audio` gives the sound a session of its own.
 - At the start of a run each session is pulled once until its catalog lists its tracks (the main picture's name and
   codec come from the camera), then closed unless someone already reads it. The broadcast is announced once the main
-  picture and sound are listed; the sizes are listed after it.
+  picture and sound are listed (a `--camera-audio` is listed beside the main session, before it); the sizes are
+  listed after it.
 - With `--descriptions-socket` (`MOQ_DESCRIPTIONS_SOCKET`), the agent says what each source would send, and a session it
   describes is listed without that first pull: nothing is opened until somebody watches. The socket is agent → CLI like
   `--relays-socket`; a line is an object of each source's codecs and their decoder configuration, keyed by the URL it was
@@ -228,7 +257,8 @@ changes.
 - A session that fails, ends, or whose timeline jumps while wanted is pulled again with backoff into the same tracks:
   a new session lands on the run's clock by wall time, and a group at or before the last one copied is not copied
   again. So the broadcast stays announced while the camera is unreachable, unlike the default, where the run ends
-  with the main session. A final error on the main session is still fatal.
+  with the main session. A final error on the main session is still fatal; on a size or a
+  `--camera-audio` it leaves that track unserved for the rest of the run.
 - `catalog::Producer::count` (in `rs/moq-mux/src/catalog/producer.rs`) counts the copied frames, so `--report` covers
   them; the uplink allocator (`with_bandwidth`) is not claimed on.
 
