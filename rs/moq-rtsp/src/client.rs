@@ -122,6 +122,10 @@ pub struct Tracks {
 	/// Publish no sound, never asking for it: for a second picture of a camera whose sound another
 	/// session carries.
 	pub mute: bool,
+	/// Publish no picture, never asking for one: for a camera's sound pulled from a session of its own, whose
+	/// pictures other sessions carry. A session left with no stream to publish fails with
+	/// [`Error::NoSupportedStream`].
+	pub blind: bool,
 	/// The video track's [`preference`](hang::catalog::VideoConfig::preference) in the catalog.
 	pub preference: i32,
 }
@@ -262,6 +266,8 @@ impl Client {
 		let mut skipped = Vec::new();
 		for (index, stream) in session.streams().iter().enumerate() {
 			let kind = match (stream.media(), stream.encoding_name()) {
+				// conservation.tv: a blind session never asks for its picture.
+				("video", _) if self.tracks.blind => continue,
 				("video", "h264") => Kind::H264,
 				("video", "h265") => Kind::H265,
 				// conservation.tv: a muted session never asks for its sound.
@@ -1372,6 +1378,31 @@ mod tests {
 		let snapshot = pull_named(vec![Media::H264 { sprop: true }, Media::Aac], tracks, 1, 0).await;
 		assert!(snapshot.video.renditions.contains_key("video/120p"), "{snapshot:?}");
 		assert!(snapshot.audio.renditions.is_empty(), "{snapshot:?}");
+	}
+
+	/// conservation.tv: a blind session publishes its sound under the name given, and no picture, starting at once
+	/// since there is no keyframe to wait for.
+	#[tokio::test]
+	async fn a_blind_session_publishes_no_picture() {
+		let tracks = Tracks {
+			audio: Some("audio/source".to_string()),
+			blind: true,
+			..Tracks::default()
+		};
+		let server = Server::bind(vec![Media::H264 { sprop: true }, Media::Aac]).await;
+		let (broadcast, catalog) = broadcast();
+		let client = named(server.url(), tracks);
+		let pull = tokio::spawn({
+			let (broadcast, catalog) = (broadcast.clone(), catalog.clone());
+			async move { client.pull(&broadcast, &catalog).await }
+		});
+		let mut session = within("PLAY", server.accept(1000)).await;
+		session.aac(1, 1000, b"audio").await;
+		let snapshot = catalog_with(&catalog, 0, 1).await;
+		session.close().await;
+		assert_eq!(within("the pull", pull).await.unwrap().unwrap(), End::Closed);
+		assert!(snapshot.video.renditions.is_empty(), "{snapshot:?}");
+		assert!(snapshot.audio.renditions.contains_key("audio/source"), "{snapshot:?}");
 	}
 
 	/// conservation.tv: a video name cannot name two pictures, nor a track the broadcast already holds.

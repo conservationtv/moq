@@ -16,12 +16,15 @@
 //!   written, each under its own start. Once nobody has wanted the track for [`LINGER`] it is dropped
 //!   unfinished, so the next reader asks for it again, and a session none of whose tracks is held
 //!   closes. The camera's own session carries its picture and its sound, so it is open while either
-//!   is wanted.
+//!   is wanted; with `--camera-audio` the sound is a session of its own, open only while the sound is
+//!   wanted, and the camera's own session only while its picture is.
 //! - At the start of a run each session is listed by the agent's description of it, where there is one
 //!   ([`describe`](crate::describe)), with no session opened. One that is not described is pulled
 //!   once, until its catalog lists its tracks: the
 //!   camera's own picture is named and described by the camera, not the flags. The broadcast is
 //!   announced once the camera's own picture and sound are listed, and the sizes are pulled then. A
+//!   `--camera-audio` is listed beside the camera's own session, before the announce, which waits for
+//!   it unless it fails before it is listed ([`first_listing`](crate::ladder::first_listing)). A
 //!   session nobody asked for meanwhile closes as soon as it is listed.
 //!
 //! Every session lands on the run's clock by wall time, as sessions sharing a catalog do, so a later
@@ -32,7 +35,8 @@
 //! sound): a name means one content, so the next run publishes under a fresh identity. A session
 //! that fails, ends or whose timeline jumps while it is wanted is pulled again with backoff into the
 //! same tracks, which stay served meanwhile. A final error on the camera's own session is fatal, as
-//! without `--on-demand`; on a size it leaves that size unserved for the rest of the run.
+//! without `--on-demand`; on a size, or the sound's own session, it leaves that track unserved for
+//! the rest of the run.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, PoisonError};
@@ -60,12 +64,15 @@ struct Session<'a> {
 	label: &'a str,
 	/// Where it is pulled from, and what its picture is named.
 	source: &'a crate::ladder::Size,
-	/// Whether it is the camera's own picture and sound, whose final error is fatal.
+	/// Whether it is the camera's own session, whose final error is fatal.
 	main: bool,
 	/// How many hold the session open: its probe, and each of its tracks being served.
 	leases: watch::Sender<usize>,
 	/// The private broadcast the open session publishes into, once its catalog lists its tracks.
 	open: watch::Sender<Option<Source>>,
+	/// Raised when a connection ends before its tracks are listed, or the session cannot be published at all: the
+	/// announce waits on the sound's session only until then.
+	unheard: watch::Sender<bool>,
 }
 
 /// A session's private broadcast.
@@ -161,25 +168,28 @@ struct Run<'a> {
 	listed: Mutex<BTreeMap<String, Listed>>,
 }
 
-/// Publish the camera's own session and every size as one broadcast whose sessions open on demand,
-/// announced once its first catalog lists the camera's own picture, setting `published` then.
+/// Publish the camera's own session, the sound's when it has its own (`audio`), and every size as one
+/// broadcast whose sessions open on demand, announced once its first catalog lists the camera's own
+/// picture and its sound, setting `published` then.
 ///
 /// Returns [`End::Jumped`](moq_rtsp::End::Jumped) when the camera's pictures changed, for the
 /// caller to publish the next run at once.
 pub(crate) async fn run(
 	target: &ImportTarget,
 	main: &crate::ladder::Size,
+	audio: Option<&crate::ladder::Size>,
 	sizes: &[crate::ladder::Size],
 	descriptions: Option<&Descriptions>,
 	published: &mut bool,
 ) -> Result<moq_rtsp::End, Failure> {
-	run_lingering(target, main, sizes, descriptions, published, LINGER).await
+	run_lingering(target, main, audio, sizes, descriptions, published, LINGER).await
 }
 
 /// [`run`], dropping a track nobody has wanted for `linger`.
 async fn run_lingering(
 	target: &ImportTarget,
 	main: &crate::ladder::Size,
+	audio: Option<&crate::ladder::Size>,
 	sizes: &[crate::ladder::Size],
 	descriptions: Option<&Descriptions>,
 	published: &mut bool,
@@ -213,15 +223,31 @@ async fn run_lingering(
 		main,
 		leases: watch::Sender::new(0),
 		open: watch::Sender::new(None),
+		unheard: watch::Sender::new(false),
 	};
+	// The camera's own session and the sound's, listed before the announce; then the sizes.
 	let mut sessions = vec![session("main", main, true)];
+	sessions.extend(audio.map(|audio| session(&audio.name, audio, false)));
+	let own = sessions.len();
 	sessions.extend(sizes.iter().map(|size| session(&size.name, size, false)));
+	let unheard = audio.map(|_| sessions[1].unheard.subscribe());
+
+	// The camera's own session and the sound's, from the start; the sound's ends the run only when
+	// its pictures change, never on a final error.
+	let first = async {
+		let pulls = sessions[..own].iter().enumerate();
+		let mut pulls: futures::stream::FuturesUnordered<_> =
+			pulls.map(|(index, session)| run.session(index, session)).collect();
+		match pulls.next().await {
+			Some(end) => end,
+			None => std::future::pending().await,
+		}
+	};
 
 	// A relay asks for a broadcast's tracks the moment it is announced, so wait for the camera's
-	// own picture to be listed; then list the sizes beside it.
+	// own picture and its sound to be listed; then list the sizes beside them.
 	let rest = async {
-		let mut updates = catalog.consume()?;
-		if updates.next().await?.is_none() {
+		if !crate::ladder::first_listing(&catalog, unheard).await? {
 			return std::future::pending().await;
 		}
 		route.announce().context("failed to announce broadcast")?;
@@ -231,7 +257,7 @@ async fn run_lingering(
 	};
 	let rest = async {
 		rest.await.map_err(Failure::Local)?;
-		let pulls = sessions.iter().enumerate().skip(1);
+		let pulls = sessions.iter().enumerate().skip(own);
 		let mut pulls: futures::stream::FuturesUnordered<_> =
 			pulls.map(|(index, session)| run.session(index, session)).collect();
 		match pulls.next().await {
@@ -241,7 +267,7 @@ async fn run_lingering(
 	};
 
 	let end = tokio::select! {
-		end = run.session(0, &sessions[0]) => end,
+		end = first => end,
 		end = rest => end,
 		() = run.serve(&mut requests, &sessions) => Ok(moq_rtsp::End::Closed),
 	};
@@ -298,6 +324,9 @@ impl Run<'_> {
 			if listed {
 				backoff = BACKOFF_INITIAL;
 			}
+			if !listed {
+				session.unheard.send_replace(true);
+			}
 			match outcome? {
 				Outcome::Unwanted => {
 					tracing::info!(session = %label, "RTSP session closed, nobody is watching it");
@@ -321,7 +350,7 @@ impl Run<'_> {
 				Outcome::Ended(Ok(_)) => tracing::info!(session = %label, "RTSP session ended"),
 				Outcome::Ended(Err(err)) if err.is_final() && session.main => return Err(Failure::Session(err)),
 				Outcome::Ended(Err(err)) if err.is_final() => {
-					tracing::warn!(session = %label, "camera size cannot be pulled: {err}");
+					tracing::warn!(session = %label, "camera session cannot be pulled; its tracks are unserved until the next run: {err}");
 					drop(probe);
 					return std::future::pending().await;
 				}
@@ -430,6 +459,7 @@ impl Run<'_> {
 			// As a session pulled to see would be: it cannot be published beside the one that has its name.
 			Ok(Listing::Taken(name)) => {
 				tracing::warn!(session = %session.label, track = %name, "camera size is the name of another picture; not publishing it");
+				session.unheard.send_replace(true);
 				std::future::pending().await
 			}
 			Err(Failure::Local(err)) => {
@@ -453,7 +483,10 @@ impl Run<'_> {
 		let list = || {
 			let mut catalog = Catalog::default();
 			let mut infos = BTreeMap::new();
-			if let Some(mut video) = description.video()? {
+			// The sound's own session never asks for a picture, as a size's never asks for a sound.
+			if session.source.picture
+				&& let Some(mut video) = description.video()?
+			{
 				video.preference = session.source.preference;
 				let name = match (session.main, video.coded_width, video.coded_height) {
 					(true, Some(width), Some(height)) if width > 0 && height > 0 => {
@@ -464,8 +497,8 @@ impl Run<'_> {
 				infos.insert(name.clone(), self.catalog.track_info(hang::catalog::PRIORITY.video));
 				catalog.video.renditions.insert(name, video);
 			}
-			// A size's sound is never asked for: the camera's own session carries it.
-			if session.main
+			// A size's sound is never asked for: the camera's own session, or the sound's, carries it.
+			if session.source.sound
 				&& let Some(audio) = description.audio()?
 			{
 				infos.insert(
@@ -808,7 +841,7 @@ fn audio(listed: &AudioConfig, pulled: &AudioConfig) -> Option<AudioConfig> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use moq_rtsp::fake::{self, Media, Server};
 
 	use super::*;
@@ -817,7 +850,7 @@ mod tests {
 	/// A linger short enough to wait out.
 	const SHORT: Duration = Duration::from_millis(200);
 
-	async fn within<T>(what: &str, step: impl Future<Output = T>) -> T {
+	pub(crate) async fn within<T>(what: &str, step: impl Future<Output = T>) -> T {
 		match kio::clock::timeout(WAIT, step).await {
 			Ok(out) => out,
 			Err(_) => panic!("{what} timed out"),
@@ -825,14 +858,14 @@ mod tests {
 	}
 
 	/// The wall clock now as an NTP timestamp, for a sender report that places a session at once.
-	fn ntp_now() -> u64 {
+	pub(crate) fn ntp_now() -> u64 {
 		let unix = kio::clock::wall().saturating_duration_since(kio::clock::Wall::UNIX_EPOCH);
 		((unix.as_secs() + 2_208_988_800) << 32) | ((u64::from(unix.subsec_micros()) << 32) / 1_000_000)
 	}
 
 	/// Answer `server`'s next session and send it a reported keyframe, and a reported sound frame
 	/// when it has sound, so its catalog goes out without the report wait.
-	async fn keyframe(server: &Server, sound: bool) -> fake::Session {
+	pub(crate) async fn keyframe(server: &Server, sound: bool) -> fake::Session {
 		let mut session = within("PLAY", server.accept(0)).await;
 		session.report(0, 0, ntp_now()).await;
 		if sound {
@@ -845,8 +878,16 @@ mod tests {
 		session
 	}
 
+	/// Answer `server`'s next session, one of sound alone, and send it a reported sound frame.
+	pub(crate) async fn sound(server: &Server) -> fake::Session {
+		let mut session = within("PLAY", server.accept(0)).await;
+		session.report(0, 0, ntp_now()).await;
+		session.aac(0, 0, b"sound").await;
+		session
+	}
+
 	/// Whether `server` is dialed within a moment.
-	async fn dialed(server: &Server) -> bool {
+	pub(crate) async fn dialed(server: &Server) -> bool {
 		kio::clock::timeout(Duration::from_millis(300), server.accept(0))
 			.await
 			.is_ok()
@@ -883,6 +924,8 @@ mod tests {
 			url: main.url(),
 			client: client(&main, tracks),
 			preference: 0,
+			picture: true,
+			sound: true,
 		};
 		let mut tracks = moq_rtsp::Tracks::default();
 		tracks.video = moq_rtsp::VideoName::Named("video/90p".to_string());
@@ -892,10 +935,12 @@ mod tests {
 			url: size.url(),
 			client: client(&size, tracks),
 			preference: 0,
+			picture: true,
+			sound: false,
 		}];
 		let run = tokio::spawn(async move {
 			let mut published = false;
-			run_lingering(&target, &pulled, &sizes, None, &mut published, SHORT)
+			run_lingering(&target, &pulled, None, &sizes, None, &mut published, SHORT)
 				.await
 				.map_err(|_| ())
 		});
@@ -966,6 +1011,207 @@ mod tests {
 		run.abort();
 	}
 
+	/// The camera's own session muted, its sound from a `--camera-audio`, and a size, run on demand.
+	fn with_sound(
+		main: &Server,
+		audio: &Server,
+		size: &Server,
+	) -> (
+		moq_net::origin::Consumer,
+		tokio::task::JoinHandle<Result<moq_rtsp::End, ()>>,
+	) {
+		let origin = moq_tokio::origin::spawn();
+		let consumer = origin.consume();
+		let target = ImportTarget {
+			origin,
+			name: "camera".to_string(),
+			ingest: moq_mux::Ingest::default(),
+		};
+		let pulled = crate::ladder::Size::main(main.url(), true).unwrap();
+		let audio = crate::ladder::Size::sound(audio.url()).unwrap();
+		let mut tracks = moq_rtsp::Tracks::default();
+		tracks.video = moq_rtsp::VideoName::Named("video/90p".to_string());
+		tracks.mute = true;
+		let sizes = vec![crate::ladder::Size {
+			name: "video/90p".to_string(),
+			url: size.url(),
+			client: client(size, tracks),
+			preference: 0,
+			picture: true,
+			sound: false,
+		}];
+		let run = tokio::spawn(async move {
+			let mut published = false;
+			run_lingering(&target, &pulled, Some(&audio), &sizes, None, &mut published, SHORT)
+				.await
+				.map_err(|_| ())
+		});
+		(consumer, run)
+	}
+
+	/// With `--camera-audio`, the announce waits for the sound beside the camera's own picture, and
+	/// each is its own session: a reader of the sound opens only the sound's, and a reader of the
+	/// picture only the camera's own, which no longer carries the sound.
+	#[tokio::test]
+	async fn a_sound_of_its_own_is_open_only_while_the_sound_is_watched() {
+		kio::clock::host_time(); // real RTSP sockets, and the linger is real time
+		let main = Server::bind(vec![Media::H264 { sprop: true }, Media::Aac]).await;
+		let audio = Server::bind(vec![Media::Aac]).await;
+		let size = Server::bind(vec![Media::H264 { sprop: true }]).await;
+		let (consumer, run) = with_sound(&main, &audio, &size);
+		let mut announced = consumer.announced();
+
+		// The probes: the camera's own picture alone is not announced; with the sound it is.
+		let _probe = keyframe(&main, false).await;
+		assert!(
+			kio::clock::timeout(Duration::from_millis(300), announced.next())
+				.await
+				.is_err(),
+			"announced before the sound was listed"
+		);
+		let _probe = sound(&audio).await;
+		within("the announce", announced.next()).await.expect("announced");
+		let broadcast = within("the broadcast", consumer.request("camera", None)).await.unwrap();
+		let mut catalogs = within("the catalog", hang::catalog::Catalog::<()>::subscribe(&broadcast))
+			.await
+			.unwrap();
+		let first = within("the first catalog", catalogs.next())
+			.await
+			.unwrap()
+			.unwrap()
+			.value;
+		assert!(first.video.renditions.contains_key("video/240p"), "{first:?}");
+		assert_eq!(
+			first.audio.renditions.keys().collect::<Vec<_>>(),
+			["audio/source"],
+			"{first:?}"
+		);
+		let _probe = keyframe(&size, false).await;
+
+		// Listed and unwatched: nothing is opened again.
+		assert!(!dialed(&main).await, "the camera's own session is pulled unwatched");
+		assert!(!dialed(&audio).await, "the sound is pulled unwatched");
+
+		// A reader of the sound opens the sound's session, and only it.
+		let track = broadcast.track("audio/source").unwrap();
+		let mut reader = within("the sound's track", track.subscribe(None)).await.unwrap();
+		let _session = sound(&audio).await;
+		assert!(!dialed(&main).await, "the camera's own session is pulled for its sound");
+		within("the sound's group", reader.recv_group()).await.unwrap().unwrap();
+		drop(reader);
+
+		// A reader of the picture opens the camera's own session, and the sound's stays as it was.
+		let track = broadcast.track("video/240p").unwrap();
+		let mut reader = within("the picture's track", track.subscribe(None)).await.unwrap();
+		let _session = keyframe(&main, false).await;
+		within("the picture's group", reader.recv_group())
+			.await
+			.unwrap()
+			.unwrap();
+		kio::clock::sleep(SHORT * 3).await;
+		assert!(!dialed(&audio).await, "the sound is pulled for the picture");
+
+		run.abort();
+	}
+
+	/// A sound that cannot be pulled (here a session with no sound at all) stops holding the
+	/// announce, and leaves the camera's picture served for the run.
+	#[tokio::test]
+	async fn a_sound_that_cannot_be_pulled_leaves_the_picture_served() {
+		kio::clock::host_time(); // real RTSP sockets, and the linger is real time
+		let main = Server::bind(vec![Media::H264 { sprop: true }, Media::Aac]).await;
+		let audio = Server::bind(vec![Media::H264 { sprop: true }]).await;
+		let size = Server::bind(vec![Media::H264 { sprop: true }]).await;
+		let (consumer, run) = with_sound(&main, &audio, &size);
+		let mut announced = consumer.announced();
+		// The server answers DESCRIBE as it accepts; the pull is refused before it would PLAY.
+		let _serving = tokio::spawn(async move { audio.accept(0).await });
+
+		let _probe = keyframe(&main, false).await;
+		within("the announce", announced.next()).await.expect("announced");
+		let broadcast = within("the broadcast", consumer.request("camera", None)).await.unwrap();
+		let mut catalogs = within("the catalog", hang::catalog::Catalog::<()>::subscribe(&broadcast))
+			.await
+			.unwrap();
+		let first = within("the first catalog", catalogs.next())
+			.await
+			.unwrap()
+			.unwrap()
+			.value;
+		assert!(first.video.renditions.contains_key("video/240p"), "{first:?}");
+		assert!(first.audio.renditions.is_empty(), "{first:?}");
+
+		let track = broadcast.track("video/240p").unwrap();
+		let mut reader = within("the picture's track", track.subscribe(None)).await.unwrap();
+		let _session = keyframe(&main, false).await;
+		within("the picture's group", reader.recv_group())
+			.await
+			.unwrap()
+			.unwrap();
+		assert!(!run.is_finished(), "the run ended with the sound");
+
+		run.abort();
+	}
+
+	/// A `--camera-audio` the agent describes as a sound alone is listed with nothing pulled, beside
+	/// the camera's own picture, which is pulled once to see.
+	#[tokio::test]
+	async fn a_described_sound_is_listed_without_being_pulled() {
+		kio::clock::host_time(); // real RTSP sockets, and the linger is real time
+		use base64::Engine as _;
+		let main = Server::bind(vec![Media::H264 { sprop: true }, Media::Aac]).await;
+		let audio = Server::bind(vec![Media::Aac]).await;
+		let origin = moq_tokio::origin::spawn();
+		let consumer = origin.consume();
+		let mut announced = consumer.announced();
+		let target = ImportTarget {
+			origin,
+			name: "camera".to_string(),
+			ingest: moq_mux::Ingest::default(),
+		};
+		let pulled = crate::ladder::Size::main(main.url(), true).unwrap();
+		let sound = crate::ladder::Size::sound(audio.url()).unwrap();
+		// AAC-LC at 48 kHz in stereo.
+		let config = base64::engine::general_purpose::STANDARD.encode([0x11, 0x90]);
+		let described = serde_json::json!({
+			main.url().as_str(): null,
+			audio.url().as_str(): { "audio": { "codec": "aac", "config": config } },
+		});
+		let (_sender, sources) = watch::channel(Some(serde_json::from_value(described).unwrap()));
+		let descriptions = Descriptions::new(sources);
+		let run = tokio::spawn(async move {
+			let mut published = false;
+			run_lingering(
+				&target,
+				&pulled,
+				Some(&sound),
+				&[],
+				Some(&descriptions),
+				&mut published,
+				SHORT,
+			)
+			.await
+			.map_err(|_| ())
+		});
+
+		let _probe = keyframe(&main, false).await;
+		within("the announce", announced.next()).await.expect("announced");
+		let broadcast = within("the broadcast", consumer.request("camera", None)).await.unwrap();
+		let mut catalogs = within("the catalog", hang::catalog::Catalog::<()>::subscribe(&broadcast))
+			.await
+			.unwrap();
+		let first = within("the first catalog", catalogs.next())
+			.await
+			.unwrap()
+			.unwrap()
+			.value;
+		assert!(first.video.renditions.contains_key("video/240p"), "{first:?}");
+		assert!(first.audio.renditions.contains_key("audio/source"), "{first:?}");
+		assert!(!dialed(&audio).await, "a described sound is pulled unwatched");
+
+		run.abort();
+	}
+
 	/// What a session measures of a sound as it plays does not make it another sound.
 	#[test]
 	fn a_measured_sound_is_the_same_sound() {
@@ -1003,6 +1249,8 @@ mod tests {
 			url: main.url(),
 			client: client(&main, tracks),
 			preference: 0,
+			picture: true,
+			sound: true,
 		};
 		let described = |level: u8| -> crate::describe::Sources {
 			let mut sps = fake::H264_SPS.to_vec();
@@ -1019,7 +1267,7 @@ mod tests {
 			let descriptions = descriptions.clone();
 			tokio::spawn(async move {
 				let mut published = false;
-				run_lingering(&target, &pulled, &[], Some(&descriptions), &mut published, SHORT)
+				run_lingering(&target, &pulled, None, &[], Some(&descriptions), &mut published, SHORT)
 					.await
 					.map_err(|_| ())
 			})

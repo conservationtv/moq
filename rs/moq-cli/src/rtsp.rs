@@ -42,9 +42,17 @@ pub struct ImportArgs {
 	)]
 	pub camera_preview: Option<crate::ladder::CameraSize>,
 
+	/// conservation.tv: the camera's sound, pulled from an `rtsp://` URL of its own whose session carries only the
+	/// sound (on an Axis camera, its media URL with `audio=1&video=0`), and published as `audio/source`. The
+	/// camera's own session is then muted and carries only its picture, so with `--on-demand` each is open only
+	/// while its own track is wanted. Names the tracks as `--camera-size` does, with or without one.
+	#[usage(long = "camera-audio", value_name = "URL", help_heading = "conservation.tv")]
+	pub camera_audio: Option<Url>,
+
 	/// conservation.tv: open an RTSP session only while a reader wants a track it carries, and close it a few seconds
-	/// after the last one leaves: the camera's own session while its picture or its sound is wanted, each
-	/// `--camera-size` while its picture is. The broadcast stays announced and its catalog keeps listing every
+	/// after the last one leaves: the camera's own session while its picture or its sound is wanted (its picture
+	/// alone with `--camera-audio`, whose session is open while the sound is), each `--camera-size` while its
+	/// picture is. The broadcast stays announced and its catalog keeps listing every
 	/// rendition; each session is pulled once at the start to list it. Names the tracks as `--camera-size` does, with
 	/// or without one.
 	#[usage(long = "on-demand", help_heading = "conservation.tv")]
