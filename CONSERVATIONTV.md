@@ -157,6 +157,10 @@ After it, it switches, H.264 to H.264 only:
   less than `--delay` behind. One further behind lands at its next keyframe after what went out.
 - A switch whose rendition shows no keyframe within 10 s, ends, or fails is given up, and the current rendition
   carries on. It is not tried again until the size changes. A newer size replaces an open switch.
+- A rendition the catalog stops listing is read for 2 s more (`WITHDRAW_AFTER`), unless a switch is moving off it,
+  so a publisher that drops it has time to stop; then it is let go of, and a single video track continues on a
+  listed rendition of its codec, never one of a lower preference than it had, such as `video/preview`. Without one,
+  the export goes on with its other track until the catalog lists one again.
 - Multitrack sends every rendition and ignores the size.
 
 `moq_rtmp::Push::video_target` carries the size as a `watch::Receiver`, and `moq_rtmp::VideoTarget` re-exports the
@@ -252,6 +256,12 @@ changes.
   given on the command line, and is no protocol's own (`rs/moq-cli/src/describe.rs` says the form). A source not in it is
   waited for; `null` is pulled once, as without the socket. A session that sends other than it was described to ends the
   run, and that description is not believed again, so the next run pulls it once.
+- With `--serving-socket` (`MOQ_SERVING_SOCKET`), the agent says which tracks may be served: a line is a JSON array of
+  track names, such as `["video/720p","audio/source"]`. A request for any other is refused (`NotFound`), so a session
+  only those would need is not pulled for them, and a track being served that leaves the list ends. Nothing is served
+  until the first line. The catalog still lists every rendition, so what readers may have is the business of catalogs
+  that reference this broadcast, and the list makes sure nothing else leaves the machine. It needs `--on-demand` and
+  `MOQ_SOCKET_SECRET`.
 - A re-pulled session must list the pictures it listed before (same names, codec, size, sound); what a session
   measures (bitrate, frame rate, jitter, delay) is kept from the last session until the new one measures it. Anything
   else ends the run, and the next one publishes under a fresh identity.

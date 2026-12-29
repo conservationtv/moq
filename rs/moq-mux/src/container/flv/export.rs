@@ -185,6 +185,9 @@ pub struct Export<S: Stream> {
 	/// conservation.tv: counting from capture fell back to arrival for want of a clock, which is
 	/// logged once each time it happens.
 	unclocked: bool,
+	/// conservation.tv: wakes the export when an unlisted track is due to be let go of, even if
+	/// nothing else arrives by then.
+	withdrawing: Option<std::pin::Pin<Box<kio::clock::Sleep>>>,
 }
 
 /// conservation.tv: the size a single-track stream's picture is drawn at, in pixels.
@@ -458,6 +461,7 @@ impl<S: Stream> Export<S> {
 			shift: 0,
 			target: None,
 			switching: None,
+			withdrawing: None,
 			abandoned: None,
 			unswitchable: false,
 			delay_from: crate::container::DelayFrom::Arrival,
@@ -802,7 +806,7 @@ impl<S: Stream> Export<S> {
 	/// Read each track within its jitter window, preserving ingress timing before buffering.
 	fn fill(&mut self, waiter: &kio::Waiter) -> crate::Result<()> {
 		let mut lost = Vec::new();
-		let resumed = self.header_emitted && self.withdraw_unlisted()?;
+		let resumed = self.header_emitted && self.withdraw_unlisted(waiter)?;
 		for kind in [0, 1] {
 			let count = if kind == 0 { self.video.len() } else { self.audio.len() };
 			for index in 0..count {
@@ -932,7 +936,7 @@ impl<S: Stream> Export<S> {
 	/// conservation.tv: stop reading each track the catalog stopped listing [`WITHDRAW_AFTER`]
 	/// ago, unless a switch is moving it to a listed rendition, and continue it on a listed one of
 	/// its kind and codec if there is one. Returns whether a track continued.
-	fn withdraw_unlisted(&mut self) -> crate::Result<bool> {
+	fn withdraw_unlisted(&mut self, waiter: &kio::Waiter) -> crate::Result<bool> {
 		let now = kio::clock::now();
 		let due = |track: &FlvTrack| {
 			track.read == Read::Live
@@ -958,10 +962,41 @@ impl<S: Stream> Export<S> {
 				withdrawn = true;
 			}
 		}
+		self.wake_to_withdraw(waiter);
 		if !withdrawn {
 			return Ok(false);
 		}
 		self.replace_lost()
+	}
+
+	/// conservation.tv: arm a wake for when the next unlisted track is due, so a track that is
+	/// unlisted and silent is still let go of on time.
+	fn wake_to_withdraw(&mut self, waiter: &kio::Waiter) {
+		let due = self
+			.video
+			.iter()
+			.chain(&self.audio)
+			.filter(|track| track.read == Read::Live)
+			.filter_map(|track| track.unlisted)
+			.min()
+			.map(|since| since.saturating_add(WITHDRAW_AFTER));
+		let Some(due) = due else {
+			self.withdrawing = None;
+			return;
+		};
+		let timer = self
+			.withdrawing
+			.get_or_insert_with(|| Box::pin(kio::clock::sleep_until(due)));
+		if timer.deadline() != due {
+			timer.as_mut().reset(due);
+		}
+		if waiter.poll_future(timer.as_mut()).is_ready() {
+			// Already due, as a switch under way holds it: look again a little later.
+			timer
+				.as_mut()
+				.reset(kio::clock::now().saturating_add(std::time::Duration::from_millis(100)));
+			let _ = waiter.poll_future(timer.as_mut());
+		}
 	}
 
 	/// Whether the export outlives the failure of track `name`, which [`Self::fill`] ended.
@@ -1005,12 +1040,15 @@ impl<S: Stream> Export<S> {
 			if !matches!(track.read, Read::Lost | Read::Withdrawn) {
 				continue;
 			}
+			// Never onto a lower preference than it had, such as a picture for previews alone.
+			let floor = track.config.as_ref().map(|config| config.preference);
+			let kept = |config: &hang::catalog::VideoConfig| floor.is_none_or(|floor| config.preference >= floor);
 			let suited = (!self.multitrack)
 				.then(|| choose_video(&self.listed, self.target, Some(track.flavor), &self.replaced))
 				.flatten()
 				.and_then(|name| {
 					let config = self.listed.video.renditions.get(&name)?;
-					self.unread(&self.video, &name, &config.container)
+					(kept(config) && self.unread(&self.video, &name, &config.container))
 						.then(|| (name.clone(), config.clone()))
 				});
 			let Some((name, config)) = suited.or_else(|| {
@@ -1019,7 +1057,7 @@ impl<S: Stream> Export<S> {
 					.ranked()
 					.find(|(name, config)| {
 						video_flavor(config).ok() == Some(track.flavor)
-							&& self.unread(&self.video, name, &config.container)
+							&& kept(config) && self.unread(&self.video, name, &config.container)
 					})
 					.map(|(name, config)| (name.clone(), config.clone()))
 			}) else {

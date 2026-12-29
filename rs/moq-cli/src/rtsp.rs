@@ -70,8 +70,9 @@ pub struct ImportArgs {
 	pub descriptions_socket: Option<std::path::PathBuf>,
 
 	/// conservation.tv: serve only the tracks the agent names on this socket, a JSON array of track names such as
-	/// `["video/720p", "audio/source"]`, and refuse any other a reader asks for: with `--on-demand`, a session only a
-	/// track not served would need is never opened. A track that leaves the list stops being served. Nothing is served
+	/// `["video/720p", "audio/source"]`, and refuse any other a reader asks for, so a session only a track not served
+	/// would need is not pulled for it (one without a description is still opened once, to list it). A track that
+	/// leaves the list stops being served. Nothing is served
 	/// until the agent has said. The catalog still lists every rendition.
 	#[usage(
 		long = "serving-socket",
