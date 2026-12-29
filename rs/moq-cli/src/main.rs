@@ -927,16 +927,21 @@ fn spawn_import(
 					|| rtsp.on_demand =>
 			{
 				// What each source would send, from the agent's socket.
-				let descriptions = rtsp.descriptions_socket.zip(secret);
+				let descriptions = rtsp.descriptions_socket.zip(secret.clone());
 				let descriptions = descriptions.map(|(path, secret)| socket::follow(path, secret));
+				// Which tracks it may serve, from the agent's socket.
+				let serving = rtsp.serving_socket.zip(secret);
+				let serving = serving.map(|(path, secret)| on_demand::Serving::new(socket::follow(path, secret)));
 				tasks.spawn(ladder::import(
 					target(name),
 					rtsp.connect,
 					rtsp.camera_size,
 					rtsp.camera_preview,
 					rtsp.camera_audio,
-					rtsp.on_demand,
-					descriptions.map(describe::Descriptions::new),
+					rtsp.on_demand.then(|| on_demand::Told {
+						descriptions: descriptions.map(describe::Descriptions::new),
+						serving,
+					}),
 				));
 			}
 			ImportSource::Rtsp(rtsp) => {

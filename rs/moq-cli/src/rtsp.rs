@@ -68,6 +68,18 @@ pub struct ImportArgs {
 		help_heading = "conservation.tv"
 	)]
 	pub descriptions_socket: Option<std::path::PathBuf>,
+
+	/// conservation.tv: serve only the tracks the agent names on this socket, a JSON array of track names such as
+	/// `["video/720p", "audio/source"]`, and refuse any other a reader asks for: with `--on-demand`, a session only a
+	/// track not served would need is never opened. A track that leaves the list stops being served. Nothing is served
+	/// until the agent has said. The catalog still lists every rendition.
+	#[usage(
+		long = "serving-socket",
+		env = "MOQ_SERVING_SOCKET",
+		value_name = "PATH",
+		help_heading = "conservation.tv"
+	)]
+	pub serving_socket: Option<std::path::PathBuf>,
 }
 
 /// Pull `url` into the Origin as `target.name` until a fatal error, reconnecting with backoff.

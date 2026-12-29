@@ -382,6 +382,21 @@ impl Invocation {
 					crate::socket::SECRET_VAR
 				);
 			}
+			// conservation.tv: only an on-demand import answers each reader's request itself.
+			if let Command::Import(import) = command
+				&& let ImportSource::Rtsp(rtsp) = &import.source
+				&& rtsp.serving_socket.is_some()
+			{
+				anyhow::ensure!(
+					rtsp.on_demand,
+					"--serving-socket refuses what readers ask for, which only --on-demand answers: use it"
+				);
+				anyhow::ensure!(
+					self.moq.sockets.secret().is_some(),
+					"{} is required by --serving-socket",
+					crate::socket::SECRET_VAR
+				);
+			}
 			let Command::Export(export) = command else {
 				continue;
 			};

@@ -167,7 +167,59 @@ struct Run<'a> {
 	pool: moq_net::cache::Pool,
 	/// What the agent says of the sources; `None` without its socket.
 	descriptions: Option<&'a Descriptions>,
+	/// The tracks the agent lets it serve; `None` without its socket: every listed one.
+	serving: Option<&'a Serving>,
 	listed: Mutex<BTreeMap<String, Listed>>,
+}
+
+/// conservation.tv: what the agent tells an import on demand: what its sources would send
+/// (`--descriptions-socket`), and which tracks it may serve (`--serving-socket`).
+#[derive(Default)]
+pub struct Told {
+	pub descriptions: Option<Descriptions>,
+	pub serving: Option<Serving>,
+}
+
+/// conservation.tv: the tracks the agent lets an import serve (`--serving-socket`), by name. Nothing is
+/// served until it has said.
+#[derive(Clone)]
+pub struct Serving(watch::Receiver<Option<Vec<String>>>);
+
+impl Serving {
+	pub fn new(names: watch::Receiver<Option<Vec<String>>>) -> Self {
+		Self(names)
+	}
+
+	fn lets(names: &Option<Vec<String>>, name: &str) -> bool {
+		names.as_ref().is_some_and(|names| names.iter().any(|one| one == name))
+	}
+
+	/// Whether `name` may be served now.
+	fn allows(&self, name: &str) -> bool {
+		Self::lets(&self.0.borrow(), name)
+	}
+
+	/// Resolves once `name` may no longer be served.
+	async fn withdrawn(&self, name: &str) {
+		let mut names = self.0.clone();
+		loop {
+			if !Self::lets(&names.borrow_and_update(), name) {
+				return;
+			}
+			// The socket's task outlives every receiver, so this only ends with the run.
+			if names.changed().await.is_err() {
+				return std::future::pending().await;
+			}
+		}
+	}
+}
+
+/// Resolves once `serving` stops letting `name` be served; never without a serve list.
+async fn unserved(serving: Option<&Serving>, name: &str) {
+	match serving {
+		Some(serving) => serving.withdrawn(name).await,
+		None => std::future::pending().await,
+	}
 }
 
 /// Publish the camera's own session, the sound's when it has its own (`audio`), and every size as one
@@ -181,10 +233,10 @@ pub(crate) async fn run(
 	main: &crate::ladder::Size,
 	audio: Option<&crate::ladder::Size>,
 	sizes: &[crate::ladder::Size],
-	descriptions: Option<&Descriptions>,
+	told: &Told,
 	published: &mut bool,
 ) -> Result<moq_rtsp::End, Failure> {
-	run_lingering(target, main, audio, sizes, descriptions, published, LINGER).await
+	run_lingering(target, main, audio, sizes, told, published, LINGER).await
 }
 
 /// [`run`], dropping a track nobody has wanted for `linger`.
@@ -193,7 +245,7 @@ async fn run_lingering(
 	main: &crate::ladder::Size,
 	audio: Option<&crate::ladder::Size>,
 	sizes: &[crate::ladder::Size],
-	descriptions: Option<&Descriptions>,
+	told: &Told,
 	published: &mut bool,
 	linger: Duration,
 ) -> Result<moq_rtsp::End, Failure> {
@@ -217,7 +269,8 @@ async fn run_lingering(
 		max_age: target.ingest.max_age,
 		linger,
 		pool: route.broadcast().info().pool.clone(),
-		descriptions,
+		descriptions: told.descriptions.as_ref(),
+		serving: told.serving.as_ref(),
 		listed: Mutex::default(),
 	};
 	let session = |label, source, main| Session {
@@ -590,8 +643,14 @@ impl Run<'_> {
 						.listed()
 						.get(request.name())
 						.map(|track| (track.session, track.info.clone()));
+					// conservation.tv: a track the agent doesn't let it serve is as good as unlisted.
+					let allowed = self.serving.is_none_or(|allowed| allowed.allows(request.name()));
 					match track {
-						Some((session, info)) => serving.push(self.track(&sessions[session], request, info)),
+						Some((session, info)) if allowed => serving.push(self.track(&sessions[session], request, info)),
+						Some(_) => {
+							tracing::info!(track = %request.name(), "camera picture asked for, but not served");
+							request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+						}
 						None => request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound)),
 					}
 				}
@@ -610,6 +669,7 @@ impl Run<'_> {
 		tracing::info!(track = %name, session = %session.label, "camera picture asked for");
 		tokio::select! {
 			() = unwatched(out.demand(), self.linger) => tracing::info!(track = %name, "camera picture no longer watched"),
+			() = unserved(self.serving, &name) => tracing::info!(track = %name, "camera picture no longer served"),
 			() = self.feed(session, &name, &out, asked) => {}
 		}
 		// Dropped unfinished: the track has not ended, and the next reader asks for it again.
@@ -947,7 +1007,7 @@ pub(crate) mod tests {
 		}];
 		let run = tokio::spawn(async move {
 			let mut published = false;
-			run_lingering(&target, &pulled, None, &sizes, None, &mut published, SHORT)
+			run_lingering(&target, &pulled, None, &sizes, &Told::default(), &mut published, SHORT)
 				.await
 				.map_err(|_| ())
 		});
@@ -1038,6 +1098,7 @@ pub(crate) mod tests {
 			linger: SHORT,
 			pool: route.broadcast().info().pool.clone(),
 			descriptions: None,
+			serving: None,
 			listed: Mutex::default(),
 		};
 		let source = crate::ladder::Size::main(server.url(), true).unwrap();
@@ -1109,9 +1170,17 @@ pub(crate) mod tests {
 		}];
 		let run = tokio::spawn(async move {
 			let mut published = false;
-			run_lingering(&target, &pulled, Some(&audio), &sizes, None, &mut published, SHORT)
-				.await
-				.map_err(|_| ())
+			run_lingering(
+				&target,
+				&pulled,
+				Some(&audio),
+				&sizes,
+				&Told::default(),
+				&mut published,
+				SHORT,
+			)
+			.await
+			.map_err(|_| ())
 		});
 		(consumer, run)
 	}
@@ -1245,20 +1314,15 @@ pub(crate) mod tests {
 			audio.url().as_str(): { "audio": { "codec": "aac", "config": config } },
 		});
 		let (_sender, sources) = watch::channel(Some(serde_json::from_value(described).unwrap()));
-		let descriptions = Descriptions::new(sources);
+		let told = Told {
+			descriptions: Some(Descriptions::new(sources)),
+			..Told::default()
+		};
 		let run = tokio::spawn(async move {
 			let mut published = false;
-			run_lingering(
-				&target,
-				&pulled,
-				Some(&sound),
-				&[],
-				Some(&descriptions),
-				&mut published,
-				SHORT,
-			)
-			.await
-			.map_err(|_| ())
+			run_lingering(&target, &pulled, Some(&sound), &[], &told, &mut published, SHORT)
+				.await
+				.map_err(|_| ())
 		});
 
 		let _probe = keyframe(&main, false).await;
@@ -1328,13 +1392,17 @@ pub(crate) mod tests {
 			serde_json::from_value(serde_json::json!({ main.url().as_str(): video })).unwrap()
 		};
 		let (sender, sources) = watch::channel(None);
-		let descriptions = std::sync::Arc::new(Descriptions::new(sources));
+		let told = Told {
+			descriptions: Some(Descriptions::new(sources)),
+			..Told::default()
+		};
+		let told = std::sync::Arc::new(told);
 
 		let run = {
-			let descriptions = descriptions.clone();
+			let told = told.clone();
 			tokio::spawn(async move {
 				let mut published = false;
-				run_lingering(&target, &pulled, None, &[], Some(&descriptions), &mut published, SHORT)
+				run_lingering(&target, &pulled, None, &[], &told, &mut published, SHORT)
 					.await
 					.map_err(|_| ())
 			})
@@ -1361,6 +1429,7 @@ pub(crate) mod tests {
 		assert!(matches!(end, Ok(moq_rtsp::End::Jumped)), "{end:?}");
 		// What was contradicted is not believed again; another description is.
 		let url = main.url();
+		let descriptions = told.descriptions.as_ref().unwrap();
 		assert_eq!(descriptions.of(&url).await, None);
 		sender.send_replace(Some(described(fake::H264_SPS[3])));
 		assert!(descriptions.of(&url).await.is_some());
