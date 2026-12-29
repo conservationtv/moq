@@ -13,7 +13,7 @@ This is conservation.tv's fork of [moq-dev/moq](https://github.com/moq-dev/moq),
   `moq-cli-v0.22.2` (the same commit as `libmoq-v0.22.2`, `3b4a56f2d`), the generation of moq-relay 0.22.1, which the
   relays run unpatched. The 0.14 branch is kept at the tag `v0.14.20-ctv.2`.
 - Releases are tagged `v<moq-cli version>`, and that version is upstream's with `-ctv.N` appended, such as
-  `v0.22.2-ctv.3`. A tag builds the CLI for Linux (x86_64 and arm64, with VA-API and V4L2), macOS (arm64) and Windows
+  `v0.22.2-ctv.4`. A tag builds the CLI for Linux (x86_64 and arm64, with VA-API and V4L2), macOS (arm64) and Windows
   (x86_64), and publishes a release with `SHA256SUMS`. The sums go in the agent's manifest,
   `apps/agent/rust/core/src/binaries/manifests.rs` in conservationtv/conservationtv.
 - Every build is `--no-default-features --features transcode,openh264` (plus `vaapi,v4l2` on Linux). `openh264` is the
