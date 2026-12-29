@@ -123,16 +123,15 @@ impl std::str::FromStr for CameraSize {
 /// `target.name` until a fatal error, reconnecting with backoff as upstream's `import rtsp` does.
 /// `preview` is another such picture, listed as [`PREVIEW`] for whoever asks for it by name.
 /// `audio`, a `--camera-audio`, carries the camera's sound in place of `url`, which is then muted.
-/// With `on_demand`, each is pulled only while a reader wants it: see [`on_demand`](crate::on_demand).
-/// Its sources are listed by `descriptions` where there are any, and otherwise by pulling each once.
+/// With `on_demand`, each is pulled only while a reader wants it, as the agent tells it: see
+/// [`on_demand`](crate::on_demand).
 pub async fn import(
 	target: ImportTarget,
 	url: Url,
 	sizes: Vec<CameraSize>,
 	preview: Option<CameraSize>,
 	audio: Option<Url>,
-	on_demand: bool,
-	descriptions: Option<crate::describe::Descriptions>,
+	on_demand: Option<crate::on_demand::Told>,
 ) -> anyhow::Result<()> {
 	let main = Size::main(url.clone(), audio.is_some())?;
 	let audio = audio.map(Size::sound).transpose()?;
@@ -164,7 +163,7 @@ pub async fn import(
 		.map(|(name, _, size)| format!("{name}@{}", size.bitrate))
 		.collect();
 	let sound = audio.as_ref().map(|audio| RedactedUrl::new(&audio.url));
-	if on_demand {
+	if on_demand.is_some() {
 		tracing::info!(%url, name = %target.name, sizes = ?names, sound = ?sound, "RTSP client pulling on demand, with the camera's sizes");
 	} else {
 		tracing::info!(%url, name = %target.name, sizes = ?names, sound = ?sound, "RTSP client pulling, with the camera's sizes");
@@ -174,16 +173,8 @@ pub async fn import(
 	let mut backoff = BACKOFF_INITIAL;
 	loop {
 		let mut published = false;
-		let result = if on_demand {
-			crate::on_demand::run(
-				&target,
-				&main,
-				audio.as_ref(),
-				&pulled,
-				descriptions.as_ref(),
-				&mut published,
-			)
-			.await
+		let result = if let Some(told) = &on_demand {
+			crate::on_demand::run(&target, &main, audio.as_ref(), &pulled, told, &mut published).await
 		} else {
 			run(&target, &main.client, audio.as_ref(), &pulled, &mut published).await
 		};
