@@ -19,7 +19,9 @@
 //! record changes; a move back in time fails the export). A pick whose track fails ends alone
 //! while another track still reads, and continues on the best rendition of its kind and codec
 //! that the catalog lists and no track reads, as a publisher that loses a microphone lists the
-//! reopened one under a new name. With
+//! reopened one under a new name. conservation.tv: a pick whose rendition the catalog stops
+//! listing is read a moment longer, for its tail, then withdrawn, and continues on a listed
+//! rendition of its kind and codec, at once or once the catalog lists one again. With
 //! [`with_multitrack`](Export::with_multitrack) every rendition the stream yields
 //! is muxed instead, each as an enhanced-RTMP multitrack track addressed by its own
 //! track id (use this only for a player that advertised the `Multitrack` capability).
@@ -196,6 +198,10 @@ pub struct VideoTarget {
 
 /// conservation.tv: how long a switch may wait for a keyframe of the rendition it moves to.
 const SWITCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// conservation.tv: how long a track the catalog no longer lists is read on, for the tail of a
+/// rendition that retires as its track ends, before it is withdrawn. A rendition that leaves the
+/// catalog may stay published for other readers, so its end can't be waited for.
+const WITHDRAW_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// conservation.tv: a switch of the single video track to another rendition, which the old one
 /// carries on feeding until the new one lands on a keyframe.
@@ -258,6 +264,8 @@ struct FlvTrack {
 	announced: Option<Bytes>,
 	/// conservation.tv: the tag timestamp and presentation time of the last frame released.
 	released: Option<(u32, u32)>,
+	/// conservation.tv: since when the catalog no longer lists the rendition it reads.
+	unlisted: Option<kio::clock::Instant>,
 }
 
 /// Whether a track still reads its source.
@@ -268,6 +276,9 @@ enum Read {
 	Finished,
 	/// The track itself failed. Another rendition of its kind and codec may continue it.
 	Lost,
+	/// conservation.tv: the catalog stopped listing its rendition, so it is read no more. Another
+	/// listed rendition of its kind and codec continues it, this one too once it is listed again.
+	Withdrawn,
 	/// The track ended before its codec config, so the header left it out: nothing may continue
 	/// it, or the file would carry media its header never declared.
 	Omitted,
@@ -279,6 +290,7 @@ impl FlvTrack {
 		self.source = source.continuing(&self.source);
 		self.read = Read::Live;
 		self.empty = kio::clock::now();
+		self.unlisted = None;
 	}
 
 	/// Continue this failed track on rendition `name`, read from `source`, returning the
@@ -790,6 +802,7 @@ impl<S: Stream> Export<S> {
 	/// Read each track within its jitter window, preserving ingress timing before buffering.
 	fn fill(&mut self, waiter: &kio::Waiter) -> crate::Result<()> {
 		let mut lost = Vec::new();
+		let resumed = self.header_emitted && self.withdraw_unlisted()?;
 		for kind in [0, 1] {
 			let count = if kind == 0 { self.video.len() } else { self.audio.len() };
 			for index in 0..count {
@@ -888,7 +901,7 @@ impl<S: Stream> Export<S> {
 				}
 			}
 		}
-		let mut continued = false;
+		let mut continued = resumed;
 		for (name, err) in lost {
 			continued |= self.survive(&name, err)?;
 		}
@@ -903,6 +916,54 @@ impl<S: Stream> Export<S> {
 		Ok(())
 	}
 
+	/// conservation.tv: note since when the catalog no longer lists each track's rendition.
+	fn note_unlisted(&mut self, catalog: &Catalog) {
+		let now = kio::clock::now();
+		for track in &mut self.video {
+			let listed = catalog.video.renditions.contains_key(&track.name);
+			track.unlisted = if listed { None } else { track.unlisted.or(Some(now)) };
+		}
+		for track in &mut self.audio {
+			let listed = catalog.audio.renditions.contains_key(&track.name);
+			track.unlisted = if listed { None } else { track.unlisted.or(Some(now)) };
+		}
+	}
+
+	/// conservation.tv: stop reading each track the catalog stopped listing [`WITHDRAW_AFTER`]
+	/// ago, unless a switch is moving it to a listed rendition, and continue it on a listed one of
+	/// its kind and codec if there is one. Returns whether a track continued.
+	fn withdraw_unlisted(&mut self) -> crate::Result<bool> {
+		let now = kio::clock::now();
+		let due = |track: &FlvTrack| {
+			track.read == Read::Live
+				&& track
+					.unlisted
+					.is_some_and(|since| now.saturating_duration_since(since) >= WITHDRAW_AFTER)
+		};
+		let switching = !self.multitrack && self.switching.is_some();
+		let mut withdrawn = false;
+		for (index, track) in self.video.iter_mut().enumerate() {
+			if due(track) && !(switching && index == 0) {
+				tracing::info!(track = %track.name, "rendition no longer listed; reading it no more");
+				track.source.stop();
+				track.read = Read::Withdrawn;
+				withdrawn = true;
+			}
+		}
+		for track in &mut self.audio {
+			if due(track) {
+				tracing::info!(track = %track.name, "rendition no longer listed; reading it no more");
+				track.source.stop();
+				track.read = Read::Withdrawn;
+				withdrawn = true;
+			}
+		}
+		if !withdrawn {
+			return Ok(false);
+		}
+		self.replace_lost()
+	}
+
 	/// Whether the export outlives the failure of track `name`, which [`Self::fill`] ended.
 	///
 	/// A listed rendition of its kind and codec continues it at once. Otherwise, while another
@@ -911,7 +972,11 @@ impl<S: Stream> Export<S> {
 	/// the failure is the export's, as before. Returns whether a track continued on another rendition.
 	fn survive(&mut self, name: &str, err: crate::Error) -> crate::Result<bool> {
 		let continued = self.replace_lost()?;
-		if self.tracks().all(FlvTrack::finished) {
+		// A withdrawn track waits for its catalog to list a rendition again.
+		if self
+			.tracks()
+			.all(|track| track.finished() && track.read != Read::Withdrawn)
+		{
 			return Err(err);
 		}
 		if self
@@ -927,6 +992,9 @@ impl<S: Stream> Export<S> {
 	/// of its kind and codec, best first: the header fixed the tag shape, so a rendition of
 	/// another codec cannot continue it. Returns whether a track continued, whose new source has
 	/// yet to be polled.
+	///
+	/// conservation.tv: so is a withdrawn one, a single video track on the rendition that suits
+	/// its target. Only a failed rendition is kept from continuing a track again.
 	fn replace_lost(&mut self) -> crate::Result<bool> {
 		if !self.header_emitted {
 			return Ok(false);
@@ -934,18 +1002,27 @@ impl<S: Stream> Export<S> {
 		let mut continued = false;
 		for index in 0..self.video.len() {
 			let track = &self.video[index];
-			if track.read != Read::Lost {
+			if !matches!(track.read, Read::Lost | Read::Withdrawn) {
 				continue;
 			}
-			let Some((name, config)) = self
-				.listed
-				.video
-				.ranked()
-				.find(|(name, config)| {
-					video_flavor(config).ok() == Some(track.flavor) && self.unread(&self.video, name, &config.container)
-				})
-				.map(|(name, config)| (name.clone(), config.clone()))
-			else {
+			let suited = (!self.multitrack)
+				.then(|| choose_video(&self.listed, self.target, Some(track.flavor), &self.replaced))
+				.flatten()
+				.and_then(|name| {
+					let config = self.listed.video.renditions.get(&name)?;
+					self.unread(&self.video, &name, &config.container)
+						.then(|| (name.clone(), config.clone()))
+				});
+			let Some((name, config)) = suited.or_else(|| {
+				self.listed
+					.video
+					.ranked()
+					.find(|(name, config)| {
+						video_flavor(config).ok() == Some(track.flavor)
+							&& self.unread(&self.video, name, &config.container)
+					})
+					.map(|(name, config)| (name.clone(), config.clone()))
+			}) else {
 				continue;
 			};
 			let Some(source) = ExportSource::for_video(&self.source, &name, &config, self.delay)? else {
@@ -960,12 +1037,16 @@ impl<S: Stream> Export<S> {
 			track.fallback_description = fallback_description(&config);
 			track.dts_reserve = dts_reserve(&config);
 			track.config = Some(config);
-			self.replaced.insert(track.replace(name, source));
+			let failed = track.read == Read::Lost;
+			let left = track.replace(name, source);
+			if failed {
+				self.replaced.insert(left);
+			}
 			continued = true;
 		}
 		for index in 0..self.audio.len() {
 			let track = &self.audio[index];
-			if track.read != Read::Lost {
+			if !matches!(track.read, Read::Lost | Read::Withdrawn) {
 				continue;
 			}
 			let Some((name, config)) = self
@@ -982,7 +1063,11 @@ impl<S: Stream> Export<S> {
 			let Some(source) = ExportSource::for_audio(&self.source, &name, &config, self.delay)? else {
 				continue;
 			};
-			self.replaced.insert(self.audio[index].replace(name, source));
+			let failed = self.audio[index].read == Read::Lost;
+			let left = self.audio[index].replace(name, source);
+			if failed {
+				self.replaced.insert(left);
+			}
 			continued = true;
 		}
 		Ok(continued)
@@ -1026,6 +1111,7 @@ impl<S: Stream> Export<S> {
 			self.bind_video(&catalog)?;
 			self.bind_audio(&catalog)?;
 		} else {
+			self.note_unlisted(&catalog);
 			self.rebind(&catalog)?;
 			self.replace_lost()?;
 			if self.target.is_some() {
@@ -1043,6 +1129,8 @@ impl<S: Stream> Export<S> {
 		// publisher retires a rendition as its track finishes or drops, and the catalog
 		// update races that end on another stream, so only the track's end can say which it
 		// was: a finish ends it cleanly, and a drop is the error the export reports.
+		// conservation.tv: for [`WITHDRAW_AFTER`] at most, since a rendition can leave one
+		// catalog and stay published for another's readers (`Self::withdraw_unlisted`).
 		// Only binding adds tracks, so the clock waits on the bound set as of this update.
 		self.expect_tracks();
 		self.place_wall();
@@ -1144,6 +1232,7 @@ impl<S: Stream> Export<S> {
 				last_dts: None,
 				announced: None,
 				released: None,
+				unlisted: None,
 			});
 		}
 		Ok(())
@@ -1198,6 +1287,7 @@ impl<S: Stream> Export<S> {
 				last_dts: None,
 				announced: None,
 				released: None,
+				unlisted: None,
 			});
 		}
 		Ok(())
