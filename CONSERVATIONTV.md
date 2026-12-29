@@ -235,7 +235,8 @@ changes.
 
 - Each session is pulled into a private broadcast, never announced, whose catalog runs on the run's clock, so
   `moq_rtsp::Client::pull` and the codec importers are used as they are. The announced catalog holds a copy of each
-  session's entries, written raw, which outlive the session.
+  session's entries, written raw, which outlive the session. The private broadcast shares the announced one's cache,
+  which its origin sweeps; in a cache of its own a session would keep all it received until it closed.
 - The announced broadcast serves its media tracks through `broadcast::Requests`. A request for a listed track is
   accepted at once and opens its session; the session's groups are copied into the track under their own starts.
   Once nobody has wanted the track for 5 s (`LINGER`) it is dropped unfinished, so the next reader asks again, and a

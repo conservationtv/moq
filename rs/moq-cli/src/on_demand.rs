@@ -163,6 +163,8 @@ struct Run<'a> {
 	max_age: Option<Duration>,
 	/// [`LINGER`], shortened by tests.
 	linger: Duration,
+	/// The announced broadcast's cache, which its origin sweeps, for every session's private one.
+	pool: moq_net::cache::Pool,
 	/// What the agent says of the sources; `None` without its socket.
 	descriptions: Option<&'a Descriptions>,
 	listed: Mutex<BTreeMap<String, Listed>>,
@@ -214,6 +216,7 @@ async fn run_lingering(
 		clock,
 		max_age: target.ingest.max_age,
 		linger,
+		pool: route.broadcast().info().pool.clone(),
 		descriptions,
 		listed: Mutex::default(),
 	};
@@ -379,7 +382,11 @@ impl Run<'_> {
 		probe: &mut Option<Lease<'_>>,
 		listed: &mut bool,
 	) -> Result<Outcome, Failure> {
-		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		// In the announced broadcast's cache: a pool of its own is swept by nobody, so the session
+		// would keep everything the camera sent for as long as it stays open.
+		let mut info = moq_net::broadcast::Info::new();
+		info.pool = self.pool.clone();
+		let mut broadcast = info.produce();
 		// On the run's clock, so the session's frames land where the announced catalog says. Without
 		// the report and the uplink's allocator, which are the announced broadcast's.
 		let config = moq_mux::catalog::Config::default()
@@ -1009,6 +1016,66 @@ pub(crate) mod tests {
 		within("the sound's group", reader.recv_group()).await.unwrap().unwrap();
 
 		run.abort();
+	}
+
+	/// An open session holds only what the origin's cache keeps, not everything the camera has sent.
+	#[tokio::test]
+	async fn an_open_session_drops_what_the_cache_expires() {
+		const FRAME: usize = 10_000;
+		const FRAMES: u32 = 40;
+		kio::clock::host_time(); // real RTSP sockets, and the expiry is real time
+		let server = Server::bind(vec![Media::H264 { sprop: true }]).await;
+		let mut config = moq_net::origin::Config::default();
+		config.pool = moq_net::cache::Pool::new(moq_net::cache::Config::default().with_expiry(SHORT));
+		let origin = moq_tokio::origin::spawn_config(config);
+		let route = origin.route("camera", moq_net::origin::RouteOptions::hidden()).unwrap();
+		let clock = moq_mux::Clock::new();
+		let config = moq_mux::catalog::Config::default().with_clock(clock.clone());
+		let run = Run {
+			catalog: moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), config).unwrap(),
+			clock,
+			max_age: None,
+			linger: SHORT,
+			pool: route.broadcast().info().pool.clone(),
+			descriptions: None,
+			listed: Mutex::default(),
+		};
+		let source = crate::ladder::Size::main(server.url(), true).unwrap();
+		let session = Session {
+			label: "main",
+			source: &source,
+			main: true,
+			leases: watch::Sender::new(0),
+			open: watch::Sender::new(None),
+			unheard: watch::Sender::new(false),
+		};
+		let _lease = Lease::new(&session.leases);
+		let mut leases = session.leases.subscribe();
+		let mut open = session.open.subscribe();
+		let (mut probe, mut listed) = (None, false);
+
+		let camera = async {
+			let mut camera = keyframe(&server, false).await;
+			let source = within("the session to open", connection(&mut open, None))
+				.await
+				.unwrap();
+			let mut idr = fake::H264_IDR.to_vec();
+			idr.resize(FRAME, 0xff);
+			for frame in 1..=FRAMES {
+				camera.video(0, frame * 4500, &[&idr]).await;
+				kio::clock::sleep(Duration::from_millis(50)).await;
+			}
+			// What a live track pins, its newest group and room for it, is never dropped.
+			let pool = &source.broadcast.info().pool;
+			pool.used() - pool.pinned()
+		};
+		let idle = tokio::select! {
+			idle = camera => idle,
+			_ = run.connected(0, &session, 1, &mut leases, &mut probe, &mut listed) => panic!("the session ended"),
+		};
+		let sent = u64::from(FRAMES) * FRAME as u64;
+		assert!(idle > 0, "the session cached nothing");
+		assert!(idle < sent / 2, "{idle} of the {sent} bytes sent are still held");
 	}
 
 	/// The camera's own session muted, its sound from a `--camera-audio`, and a size, run on demand.
