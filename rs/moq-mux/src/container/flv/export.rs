@@ -572,7 +572,8 @@ impl<S: Stream> Export<S> {
 		if self.multitrack || track.finished() {
 			return Ok(());
 		}
-		let Some(chosen) = choose_video(&self.listed, self.target, Some(track.flavor), &self.replaced) else {
+		let floor = track.config.as_ref().map(|config| config.preference);
+		let Some(chosen) = choose_video(&self.listed, self.target, Some(track.flavor), &self.replaced, floor) else {
 			return Ok(());
 		};
 		if chosen == track.name {
@@ -1044,11 +1045,11 @@ impl<S: Stream> Export<S> {
 			let floor = track.config.as_ref().map(|config| config.preference);
 			let kept = |config: &hang::catalog::VideoConfig| floor.is_none_or(|floor| config.preference >= floor);
 			let suited = (!self.multitrack)
-				.then(|| choose_video(&self.listed, self.target, Some(track.flavor), &self.replaced))
+				.then(|| choose_video(&self.listed, self.target, Some(track.flavor), &self.replaced, floor))
 				.flatten()
 				.and_then(|name| {
 					let config = self.listed.video.renditions.get(&name)?;
-					(kept(config) && self.unread(&self.video, &name, &config.container))
+					self.unread(&self.video, &name, &config.container)
 						.then(|| (name.clone(), config.clone()))
 				});
 			let Some((name, config)) = suited.or_else(|| {
@@ -1230,7 +1231,7 @@ impl<S: Stream> Export<S> {
 			});
 			// conservation.tv: the rendition that suits the size drawn first, when one is set.
 			if self.target.is_some()
-				&& let Some(chosen) = choose_video(catalog, self.target, None, &self.replaced)
+				&& let Some(chosen) = choose_video(catalog, self.target, None, &self.replaced, None)
 				&& let Some(at) = ranked.iter().position(|(name, _)| **name == chosen)
 			{
 				let chosen = ranked.remove(at);
@@ -1590,11 +1591,14 @@ fn fallback_description(config: &hang::catalog::VideoConfig) -> Option<Bytes> {
 /// those FLV carries (of `flavor`, once the header fixed it) and not in `skip`, the smallest whose
 /// coded width and height are each at least 98% of the target's, else the largest. Without a
 /// target, or a rendition whose size is listed, the best of them, as upstream ranks them.
+/// `floor`, the preference of the rendition a track already reads, keeps it from moving onto a
+/// lower one, such as a picture for previews alone, when the others leave the catalog.
 fn choose_video(
 	catalog: &Catalog,
 	target: Option<VideoTarget>,
 	flavor: Option<Flavor>,
 	skip: &std::collections::HashSet<String>,
+	floor: Option<i32>,
 ) -> Option<String> {
 	let carried: Vec<_> = catalog
 		.video
@@ -1607,6 +1611,7 @@ fn choose_video(
 					config.container,
 					Container::Legacy | Container::Loc | Container::Raw | Container::Cts
 				) && !skip.contains(*name)
+				&& floor.is_none_or(|floor| config.preference >= floor)
 		})
 		.collect();
 	// Only among the highest preference it can carry: a lower one is not to be taken unasked.
@@ -1644,7 +1649,7 @@ pub(super) fn choose_unfixed(
 	target: Option<VideoTarget>,
 	skip: &std::collections::HashSet<String>,
 ) -> Option<String> {
-	choose_video(catalog, target, None, skip)
+	choose_video(catalog, target, None, skip, None)
 }
 
 fn video_flavor(config: &hang::catalog::VideoConfig) -> crate::Result<Flavor> {

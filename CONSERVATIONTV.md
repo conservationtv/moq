@@ -159,7 +159,8 @@ After it, it switches, H.264 to H.264 only:
   carries on. It is not tried again until the size changes. A newer size replaces an open switch.
 - A rendition the catalog stops listing is read for 2 s more (`WITHDRAW_AFTER`), unless a switch is moving off it,
   so a publisher that drops it has time to stop; then it is let go of, and a single video track continues on a
-  listed rendition of its codec, never one of a lower preference than it had, such as `video/preview`. Without one,
+  listed rendition of its codec. Neither that nor a switch for the size drawn moves it onto a lower preference than
+  it had, such as `video/preview`. Without one,
   the export goes on with its other track until the catalog lists one again.
 - Multitrack sends every rendition and ignores the size.
 
